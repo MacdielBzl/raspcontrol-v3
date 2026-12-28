@@ -150,3 +150,12 @@ raspcontrol-v3/
 ## 🔒 Licencia y Seguridad
 Este proyecto está bajo la Licencia MIT.
 **Nota de Seguridad:** Nunca agregues ni compartas tus archivos `.env` o tokens de producción en repositorios públicos.
+
+
+## Operación sin conexión y recuperación
+
+- El control local utiliza el último manifiesto válido. Un manifiesto incompleto se rechaza; cambios de asignación física de una salida existente requieren una transición de mantenimiento supervisada.
+- El registro WebSocket tiene un tiempo límite independiente de la conexión; una falta de respuesta provoca reconexión, no el apagado del lazo local.
+- `MAX_OFFLINE_TELEMETRY` limita el número de mensajes retenidos (2000 por defecto; rango 500–20000). Si se alcanza, se registra el descarte de los más antiguos. Ajustar el límite considerando la frecuencia de muestreo y almacenamiento; no equivale a retención indefinida. La escritura de cola está agrupada para limitar desgaste de SD, por lo que un corte brusco puede perder datos aún no guardados.
+- Con un servidor que anuncia `telemetryAck`, cada registro identificado permanece en cola hasta un acuse de persistencia positivo. Si falta el acuse se reintenta con el mismo identificador (entrega al menos una vez: un acuse perdido puede causar duplicados). Con servidores anteriores se conserva el protocolo compatible y se registra que no existe confirmación de persistencia.
+- Antes de actualizar equipos de producción, verificar la copia local y preservar `.env` y `db_store_v3.json`; probar sin carga física en banco, incluyendo modo offline, reinicio, reconexión y secuencias de relevadores.

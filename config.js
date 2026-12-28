@@ -35,6 +35,9 @@ const config = {
   RECONNECT_MAX_DELAY: 30000,    // ms
   RECONNECT_BACKOFF_FACTOR: 1.5,
   
+  // Bounded queue: tune for available disk/SD wear; overflow is explicitly logged.
+  MAX_OFFLINE_TELEMETRY: Math.max(500, Math.min(20000, Number.parseInt(process.env.MAX_OFFLINE_TELEMETRY || '2000', 10) || 2000)),
+
   // Intervals
   TELEMETRY_INTERVAL_MS: 30000,  // 30 seconds (for local testing; use 300000 in production)
   CONTROL_LOOP_INTERVAL_MS: 10000, // 10 seconds

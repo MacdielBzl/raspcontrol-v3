@@ -81,9 +81,9 @@ test('aborting an incomplete handshake keeps the gateway alive and retries witho
     } }),
     './logger.js': synthetic({ default: { info() {}, warn() {}, error() {}, debug() {}, success() {}, sync() {} } }),
     './db.js': synthetic({ default: {
-      queueTelemetry(record) { queue.push(record); },
+      queueTelemetry(record) { queue.push({...record, queueId: 'fixture-' + queue.length}); },
       getQueuedTelemetry() { return [...queue]; },
-      clearQueuedTelemetry(count) { queue.splice(0, count); resolveQueueCleared(); },
+      removeQueuedTelemetryByIds(ids) { for (let i = queue.length - 1; i >= 0; i--) if (ids.includes(queue[i].queueId)) queue.splice(i, 1); resolveQueueCleared(); },
     } }),
     './controller.js': synthetic({ default: { run() {} } }),
   };

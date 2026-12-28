@@ -2,6 +2,7 @@ import fs from 'fs';
 import { exec, execSync } from 'child_process';
 import config from './config.js';
 import logger from './logger.js';
+import { writeMcpPin } from './mcp23017.js';
 
 // Physical selectors array (empty by default: all pins and sensors must come dynamically from the manifest)
 const READ_PIN_SELECTORS = [];
@@ -20,6 +21,8 @@ const IODIRA = 0x00; // Direction of Port A (0 = output, 1 = input)
 const IODIRB = 0x01; // Direction of Port B
 const GPIOA = 0x12; // Output state register Port A
 const GPIOB = 0x13; // Output state register Port B
+const OLATA = 0x14;
+const OLATB = 0x15;
 
 // Cache current state (Default to all relays OFF / high active-low state)
 let portAState = 0xFF;
@@ -38,8 +41,7 @@ if (!isMockHardware) {
     const onoff = await import('onoff');
     Gpio = onoff.Gpio;
   } catch (error) {
-    logger.warn(`Hardware nativo (onoff/Raspberry Pi) no disponible: ${error.message}. Forzando modo de hardware simulado (MOCK).`, 'HW');
-    isMockHardware = true;
+    logger.warn(`Hardware nativo (onoff/Raspberry Pi) no disponible: ${error.message}. Continuando en modo NATIVE con controladores CLI; las escrituras fallidas se reportarán como error.`, 'HW');
   }
 }
 
@@ -48,14 +50,8 @@ if (!isMockHardware) {
     i2c = await import('i2c-bus');
     bus = i2c.openSync(1); // Open standard I2C bus 1 on Raspberry Pi
 
-    // Configure MCP23017 ports as outputs (write 0x00)
-    bus.writeByteSync(MCP23017_ADDRESS, IODIRA, 0x00);
-    bus.writeByteSync(MCP23017_ADDRESS, IODIRB, 0x00);
-
-    // Write default state (all 1s/relays OFF)
-    bus.writeByteSync(MCP23017_ADDRESS, GPIOA, portAState);
-    bus.writeByteSync(MCP23017_ADDRESS, GPIOB, portBState);
-    logger.success('Expansor I2C MCP23017 inicializado en la dirección 0x20.', 'HW');
+    // Abrir el bus no debe cambiar direcciones ni estados de salidas existentes.
+    logger.info('Bus I2C abierto; MCP23017 queda en modo de observación hasta una orden explícita.', 'HW');
   } catch (err) {
     logger.warn('No se pudo inicializar el MCP23017 en el bus I2C. Continuando sin el expansor.', 'HW');
   }
@@ -102,14 +98,11 @@ export class GpioRelay {
   }
 
   async write(value) {
-    this.hasBeenWritten = true;
-    
     // Normalize logical ON/OFF: 0 = ON, 1 = OFF (or boolean true = ON, false = OFF)
     const isLogicalOn = value === 0 || value === true || value === '0' || value === 'true';
     
     // Calculate physical level (Active-Low: 0V=ON, 3.3V=OFF. Active-High: 3.3V=ON, 0V=OFF)
     const physicalLevel = this.activeLow ? (isLogicalOn ? 0 : 1) : (isLogicalOn ? 1 : 0);
-    this.lastWrittenLevel = physicalLevel;
 
     if (isMockHardware) {
       if (this.isModbus) {
@@ -122,6 +115,8 @@ export class GpioRelay {
       } else {
         logger.hw(`[SIMULACIÓN ${this.isI2C ? 'I2C MCP23017' : 'GPIO'}] Pin ${this.pin} (McpPin: ${this.mcpPin}) establecido en ${physicalLevel} (${isLogicalOn ? 'ENCENDIDO' : 'APAGADO'})`, 'HW');
       }
+      this.hasBeenWritten = true;
+      this.lastWrittenLevel = physicalLevel;
       return true;
     }
 
@@ -133,11 +128,17 @@ export class GpioRelay {
         if (isRTU) {
           const { getModbusRTUClient } = await import('./modbus_honeywell.js');
           const client = getModbusRTUClient(this.deviceId);
-          return await client.writeSystemMode(isLogicalOn);
+        const success = await client.writeSystemMode(isLogicalOn);
+        if (success === false) return false;
+        this.hasBeenWritten = true; this.lastWrittenLevel = physicalLevel;
+        return true;
         } else if (isTCP) {
           const { getModbusTCPClient } = await import('./modbus_honeywell.js');
           const client = getModbusTCPClient(this.deviceId);
-          return await client.writeSystemMode(isLogicalOn);
+        const success = await client.writeSystemMode(isLogicalOn);
+        if (success === false) return false;
+        this.hasBeenWritten = true; this.lastWrittenLevel = physicalLevel;
+        return true;
         } else {
           logger.warn(`[Advertencia Modbus] Cadena de conexión Modbus no válida: ${this.deviceId}`, 'HW');
           return false;
@@ -146,44 +147,30 @@ export class GpioRelay {
         logger.error(`[Error Modbus] Fallo al escribir el modo de sistema en ${this.deviceId}`, err, 'HW');
         return false;
       }
+    } else if (this.isI2C && !bus) {
+      logger.warn(`[UNAVAILABLE I2C] No se escribe el pin ${this.pin}: MCP23017/bus no disponible.`, 'HW');
+      return false;
     } else if (this.isI2C && bus) {
-      try {
-        const isPortB = this.mcpPin >= 8;
-        const bitPosition = isPortB ? this.mcpPin - 8 : this.mcpPin;
-        const register = isPortB ? GPIOB : GPIOA;
-        let currentState = isPortB ? portBState : portAState;
-
-        if (physicalLevel === 0) {
-          currentState &= ~(1 << bitPosition); // Set bit low
-        } else {
-          currentState |= (1 << bitPosition);  // Set bit high
-        }
-
-        if (isPortB) {
-          portBState = currentState;
-        } else {
-          portAState = currentState;
-        }
-
-        bus.writeByteSync(MCP23017_ADDRESS, register, currentState);
-        return true;
-      } catch (err) {
-        logger.error(`[Error I2C] Fallo al escribir el pin ${this.pin} en el MCP23017`, err, 'HW');
-        return false;
-      }
+      const success = writeMcpPin(bus, MCP23017_ADDRESS, this.mcpPin, physicalLevel, { olatA: OLATA, olatB: OLATB, iodirA: IODIRA, iodirB: IODIRB });
+      if (!success) logger.error(`[Error I2C] Fallo al leer/escribir el pin ${this.pin} en el MCP23017`, null, 'HW');
+      if (success) { this.hasBeenWritten = true; this.lastWrittenLevel = physicalLevel; }
+      return success;
     } else if (this.gpio) {
       try {
         this.gpio.writeSync(physicalLevel);
+        this.hasBeenWritten = true; this.lastWrittenLevel = physicalLevel;
         return true;
       } catch (err) {
         logger.error(`[Error GPIO] Fallo al escribir el pin ${this.pin} con onoff (${err.message}). Recurriendo a controladores CLI...`, null, 'HW');
         this.gpio = null;
-        this.writeCli(physicalLevel);
-        return true;
+        const success = this.writeCli(physicalLevel);
+        if (success) { this.hasBeenWritten = true; this.lastWrittenLevel = physicalLevel; }
+        return success;
       }
     } else {
-      this.writeCli(physicalLevel);
-      return true;
+      const success = this.writeCli(physicalLevel);
+      if (success) { this.hasBeenWritten = true; this.lastWrittenLevel = physicalLevel; }
+      return success;
     }
   }
 
@@ -198,29 +185,21 @@ export class GpioRelay {
       try {
         switch (detectedCliDriver) {
           case 'pinctrl':
-            execSync(`pinctrl set ${this.pin} op ${levelStr}`, execOpts);
-            return;
+            execSync(`pinctrl set ${this.pin} op ${levelStr}`, execOpts); return true;
           case 'sudo-pinctrl':
-            execSync(`sudo pinctrl set ${this.pin} op ${levelStr}`, execOpts);
-            return;
+            execSync(`sudo pinctrl set ${this.pin} op ${levelStr}`, execOpts); return true;
           case 'gpioset-0':
-            execSync(`gpioset 0 ${this.pin}=${levelBit}`, execOpts);
-            return;
+            execSync(`gpioset 0 ${this.pin}=${levelBit}`, execOpts); return true;
           case 'gpioset-4':
-            execSync(`gpioset 4 ${this.pin}=${levelBit}`, execOpts);
-            return;
+            execSync(`gpioset 4 ${this.pin}=${levelBit}`, execOpts); return true;
           case 'sudo-gpioset-0':
-            execSync(`sudo gpioset 0 ${this.pin}=${levelBit}`, execOpts);
-            return;
+            execSync(`sudo gpioset 0 ${this.pin}=${levelBit}`, execOpts); return true;
           case 'sudo-gpioset-4':
-            execSync(`sudo gpioset 4 ${this.pin}=${levelBit}`, execOpts);
-            return;
+            execSync(`sudo gpioset 4 ${this.pin}=${levelBit}`, execOpts); return true;
           case 'raspi-gpio':
-            execSync(`raspi-gpio set ${this.pin} op ${levelStr}`, execOpts);
-            return;
+            execSync(`raspi-gpio set ${this.pin} op ${levelStr}`, execOpts); return true;
           case 'sudo-raspi-gpio':
-            execSync(`sudo raspi-gpio set ${this.pin} op ${levelStr}`, execOpts);
-            return;
+            execSync(`sudo raspi-gpio set ${this.pin} op ${levelStr}`, execOpts); return true;
         }
       } catch {
         // Si falló el driver en caché, invalidar y re-escanear
@@ -245,18 +224,16 @@ export class GpioRelay {
         execSync(cand.cmd, execOpts);
         detectedCliDriver = cand.name;
         logger.success(`[GPIO CLI] Controlador detectado y enrutado: ${cand.name}`, 'HW');
-        return;
+        return true;
       } catch { }
     }
 
     detectedCliDriver = 'none';
     logger.error(`[Error GPIO] No se pudo escribir en el pin ${this.pin} (onoff y herramientas CLI fallaron)`, null, 'HW');
+    return false;
   }
 
   async release() {
-    try {
-      await this.write(1); // Ensure relay is safely turned OFF before releasing pin
-    } catch { }
     if (!isMockHardware && !this.isI2C && !this.isModbus && this.gpio) {
       try {
         this.gpio.unexport();

@@ -14,10 +14,16 @@ let connectTimeout = null;
 let commandCallback = null;
 let reconnectTimer = null;
 let isFlushingTelemetry = false;
+let supportsTelemetryAck = false;
+let pendingTelemetryAck = null;
+let telemetryAckTimeout = null;
+const liveQueueIds = new Set();
 
 const HEARTBEAT_INTERVAL_MS = 25000;
 const HEARTBEAT_ACK_TIMEOUT_MS = 12000;
 const CONNECT_TIMEOUT_MS = 10000;
+const REGISTER_TIMEOUT_MS = 15000;
+const TELEMETRY_ACK_TIMEOUT_MS = 30000;
 
 export const wsClient = {
   /**
@@ -67,6 +73,13 @@ export const wsClient = {
           connectTimeout = null;
         }
         logger.success('Conexión WebSocket establecida. Enviando handshake de registro...', 'NET');
+        const openedSocket = ws;
+        connectTimeout = setTimeout(() => {
+          if (ws === openedSocket && !registered) {
+            logger.warn('Tiempo de espera de registro agotado; reconectando.', 'NET');
+            wsClient.forceReconnect();
+          }
+        }, REGISTER_TIMEOUT_MS);
         wsClient.send('register', {
           gatewayId: config.GATEWAY_ID,
           token: config.GATEWAY_TOKEN
@@ -114,6 +127,13 @@ export const wsClient = {
    * Cleans up running intervals, timeouts, and states on disconnect.
    */
   cleanup: () => {
+    supportsTelemetryAck = false;
+    pendingTelemetryAck = null;
+    liveQueueIds.clear();
+    if (telemetryAckTimeout) {
+      clearTimeout(telemetryAckTimeout);
+      telemetryAckTimeout = null;
+    }
     if (heartbeatInterval) {
       clearInterval(heartbeatInterval);
       heartbeatInterval = null;
@@ -212,17 +232,34 @@ export const wsClient = {
 
     switch (event) {
       case 'register_ack':
+        if (data?.success === false) { wsClient.forceReconnect(); break; }
+        if (connectTimeout) {
+          clearTimeout(connectTimeout);
+          connectTimeout = null;
+        }
         registered = true;
+        supportsTelemetryAck = data?.telemetryAck === true;
+        if (!supportsTelemetryAck) logger.warn('Servidor sin confirmación de persistencia de telemetría; modo compatible anterior.', 'NET');
         reconnectDelay = config.RECONNECT_INITIAL_DELAY;
         logger.success('Gateway registrado y autenticado con éxito en el servidor.', 'NET');
         wsClient.startHeartbeat();
         wsClient.flushOfflineTelemetry();
         break;
 
+      case 'telemetry_ack':
+        if (!registered || !supportsTelemetryAck || !pendingTelemetryAck || data?.success !== true || data?.queueId !== pendingTelemetryAck) break;
+        if (telemetryAckTimeout) clearTimeout(telemetryAckTimeout);
+        telemetryAckTimeout = null;
+        db.removeQueuedTelemetryByIds([pendingTelemetryAck]);
+        liveQueueIds.delete(pendingTelemetryAck);
+        pendingTelemetryAck = null;
+        wsClient.flushOfflineTelemetry();
+        break;
+
       case 'gateway_manifest':
         if (data) {
           logger.sync('Se recibió actualización de manifiesto del servidor.', 'NET');
-          db.saveManifest(data);
+          if (db.saveManifest(data) === false) break;
           try {
             controller.run();
           } catch (ctrlErr) {
@@ -293,9 +330,15 @@ export const wsClient = {
       event: 'telemetry',
       gatewayId: config.GATEWAY_ID,
       telemetry: telemetryData,
+      metrics: telemetryData?.metrics,
       timestamp: new Date().toISOString()
     };
 
+    if (supportsTelemetryAck && registered) {
+      liveQueueIds.add(db.queueTelemetry(payload));
+      wsClient.flushOfflineTelemetry();
+      return;
+    }
     if (wsClient.isConnected() && registered) {
       const success = wsClient.send('telemetry', payload);
       if (success) {
@@ -321,6 +364,11 @@ export const wsClient = {
       timestamp: new Date().toISOString()
     };
 
+    if (supportsTelemetryAck && registered) {
+      db.queueTelemetry(payload);
+      wsClient.flushOfflineTelemetry();
+      return false; // Queued until persistence is acknowledged.
+    }
     if (wsClient.isConnected() && registered) {
       const success = wsClient.send('energy_telemetry', payload);
       if (success) {
@@ -338,6 +386,24 @@ export const wsClient = {
    * Flushes any queued offline telemetry records to the server with rate-limiting and race protection.
    */
   flushOfflineTelemetry: async () => {
+    if (supportsTelemetryAck) {
+      if (!registered || !wsClient.isConnected() || pendingTelemetryAck || isFlushingTelemetry) return;
+      const record = db.getQueuedTelemetry()[0];
+      if (!record?.queueId) return;
+      const eventType = record.event === 'energy_telemetry' ? 'energy_telemetry' : liveQueueIds.has(record.queueId) ? 'telemetry' : 'telemetry_offline';
+      pendingTelemetryAck = record.queueId;
+      const socket = ws;
+      telemetryAckTimeout = setTimeout(() => {
+        if (ws === socket && pendingTelemetryAck === record.queueId) {
+          logger.warn('Telemetría sin confirmación de persistencia; se conserva para reintento.', 'NET');
+          wsClient.forceReconnect();
+        }
+      }, TELEMETRY_ACK_TIMEOUT_MS);
+      if (!wsClient.send(eventType, record)) {
+        wsClient.forceReconnect();
+      }
+      return;
+    }
     if (isFlushingTelemetry) {
       logger.debug('Vaciado de telemetría fuera de línea ya en progreso. Omitiendo llamada concurrente.', 'NET');
       return;
@@ -345,20 +411,23 @@ export const wsClient = {
 
     isFlushingTelemetry = true;
     try {
-      const queued = db.getQueuedTelemetry();
+      const legacySocket = ws;
+      const queued = db.getQueuedTelemetry().slice();
       if (queued.length === 0) return;
 
       logger.sync(`Transmitiendo ${queued.length} registros de telemetría fuera de línea en cola...`, 'NET');
       
       let sentCount = 0;
+      const sentIds = [];
       for (const record of queued) {
-        if (!wsClient.isConnected() || !registered) break;
+        if (!wsClient.isConnected() || !registered || ws !== legacySocket || supportsTelemetryAck) break;
         
         const eventType = record.event === 'energy_telemetry' ? 'energy_telemetry' : 'telemetry_offline';
         
         const success = wsClient.send(eventType, record);
         if (success) {
           sentCount++;
+          if (record.queueId) sentIds.push(record.queueId);
           await new Promise(resolve => setTimeout(resolve, 50));
         } else {
           break;
@@ -366,13 +435,14 @@ export const wsClient = {
       }
 
       if (sentCount > 0) {
-        db.clearQueuedTelemetry(sentCount);
+        db.removeQueuedTelemetryByIds(sentIds);
         logger.success(`Se transmitieron con éxito ${sentCount} registros fuera de línea.`, 'NET');
       }
     } catch (err) {
       logger.error('Error durante el vaciado de telemetría fuera de línea:', err, 'NET');
     } finally {
       isFlushingTelemetry = false;
+      if (supportsTelemetryAck && registered) wsClient.flushOfflineTelemetry();
     }
   },
 

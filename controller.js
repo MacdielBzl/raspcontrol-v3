@@ -4,6 +4,7 @@ import logger from './logger.js';
 import db from './db.js';
 import hardware from './hardware.js';
 import wsClient from './websocket.js';
+import { isScheduleActiveAt } from './schedule.js';
 
 // Cache for instanced hardware relays to avoid re-exporting pins
 const relayPins = {};
@@ -28,45 +29,7 @@ function getRelayInstance(pin, deviceId, activeLow = true) {
  * Properly handles midnight transitions (e.g., 22:00:00 to 06:00:00 across days).
  */
 function isScheduleActive(sch) {
-  if (!sch || !sch.days || !Array.isArray(sch.days) || sch.days.length === 0) return false;
-  
-  const now = moment().tz(config.TIMEZONE);
-  const currentDay = now.isoWeekday().toString(); // 1 = Monday, ..., 7 = Sunday
-  const yesterdayDay = now.clone().subtract(1, 'day').isoWeekday().toString();
-  
-  const currentTimeStr = now.format(config.TIME_FORMAT);
-  
-  const padTime = (t, def) => {
-    if (!t) return def;
-    const parts = String(t).trim().split(':');
-    if (parts.length === 1) return `${parts[0].padStart(2, '0')}:00:00`;
-    if (parts.length === 2) return `${parts[0].padStart(2, '0')}:${parts[1].padStart(2, '0')}:00`;
-    return `${parts[0].padStart(2, '0')}:${parts[1].padStart(2, '0')}:${parts[2].padStart(2, '0')}`;
-  };
-
-  const startTime = padTime(sch.startTime, '00:00:00');
-  const endTime = padTime(sch.endTime, '23:59:59');
-
-  const matchesDay = (dayList, targetDay) => {
-    return dayList.some(d => {
-      const s = String(d).trim();
-      return s === targetDay || (targetDay === '7' && s === '0') || (targetDay === '0' && s === '7');
-    });
-  };
-  
-  if (startTime <= endTime) {
-    const dayMatches = matchesDay(sch.days, currentDay);
-    return dayMatches && currentTimeStr >= startTime && currentTimeStr <= endTime;
-  } else {
-    // Overnight window (e.g. 22:00:00 to 06:00:00)
-    if (currentTimeStr >= startTime) {
-      return matchesDay(sch.days, currentDay);
-    }
-    if (currentTimeStr <= endTime) {
-      return matchesDay(sch.days, yesterdayDay);
-    }
-    return false;
-  }
+  return isScheduleActiveAt(sch, new Date(), config.TIMEZONE);
 }
 
 // Sequential execution queue for the control loop
@@ -155,6 +118,7 @@ export const controller = {
         let desiredOn = false;
         let isLockout = false;
         let shouldSoftTrip = false;
+        let softTripKey = null;
         let activeSetpoint = dev.setpoint != null && !isNaN(Number(dev.setpoint)) ? Number(dev.setpoint) : null;
         
         // Verificación de anulación manual
@@ -193,7 +157,7 @@ export const controller = {
               const currentWindowKey = `${activeSch.startTime || '0'}_${activeSch.endTime || '0'}`;
               if (currentState.lastSoftTripKey !== currentWindowKey) {
                 shouldSoftTrip = true;
-                db.saveDeviceState(dev.id, { lastSoftTripKey: currentWindowKey });
+                softTripKey = currentWindowKey;
               }
             }
           }
@@ -259,7 +223,8 @@ export const controller = {
           targetStates[dev.id] = {
             fan: targetPin1,
             compressor: targetPin2,
-            shouldSoftTrip: Boolean(shouldSoftTrip)
+            shouldSoftTrip: Boolean(shouldSoftTrip),
+            softTripKey
           };
 
         } else {
@@ -359,7 +324,7 @@ export const controller = {
             const target = targetStates[dev.id];
             if (target && target.compressor) {
               const currentState = db.getDeviceState(dev.id);
-              if (!currentState.compressorOn) {
+              if (!currentState.compressorOn || now - gatewayStartTime < waitTimeSeconds * 1000) {
                 // Considerar el último apagado o el inicio del gateway para proteger compresores tras cortes eléctricos
                 const lastOff = Math.max(currentState.lastCompressorOff || 0, gatewayStartTime);
                 const secondsSinceOff = (now - lastOff) / 1000;
@@ -375,7 +340,7 @@ export const controller = {
           } else {
             if (targetStates[dev.id]) {
               const currentState = db.getDeviceState(dev.id);
-              if (!currentState.on) {
+              if (!currentState.on || now - gatewayStartTime < waitTimeSeconds * 1000) {
                 const lastOff = Math.max(currentState.lastCompressorOff || 0, gatewayStartTime);
                 const secondsSinceOff = (now - lastOff) / 1000;
 
@@ -409,6 +374,11 @@ export const controller = {
 
           // Secuencia segura de conmutación:
           // Al APAGAR: Apagar primero la marcha/compresor (Pin 2), esperar desexcitación, y luego apagar selector (Pin 1) a NC.
+          // Complete an interrupted soft trip before accepting any new desired state.
+          if (isTransferSwitch && currentState.softTripPendingKey) {
+            target.compressor = false;
+            target.fan = false;
+          }
           const isTurningOffBoth = !target.compressor && !target.fan;
 
           if (isTurningOffBoth) {
@@ -416,8 +386,11 @@ export const controller = {
             if (dev.compressorPin != null && (target.compressor !== currentState.compressorOn || !relay2.hasBeenWritten)) {
               logger.info(`Cambiando ${namePin2} de ${dev.name} (Pin ${dev.compressorPin}) a APAGADO`, 'CTRL');
               db.writeDeviceLog(dev.id, `${namePin2} cambiado a APAGADO (Pin ${dev.compressorPin})`);
-              await relay2.write(1);
-              db.saveDeviceState(dev.id, { compressorOn: false, lastCompressorOff: Date.now() });
+              if (await relay2.write(1)) db.saveDeviceState(dev.id, { compressorOn: false, lastCompressorOff: Date.now() });
+              else {
+                logger.error(`No se pudo aplicar ${namePin2} en ${dev.name}; se conserva estado previo y se reintentará.`, null, 'CTRL');
+                continue;
+              }
 
               if (isTransferSwitch) {
                 // Pequeña pausa de seguridad antes de soltar el selector
@@ -426,20 +399,29 @@ export const controller = {
             }
 
             // 2. Si se solicitó un pulso de desconexión activa (Soft Trip) para romper la retención de un contactor encendido en local
-            if (isTransferSwitch && target.shouldSoftTrip && dev.pin != null) {
+            if (isTransferSwitch && currentState.softTripPendingKey && dev.pin != null) {
+              // A previous pulse started but NC was not confirmed. Retry release only.
+              if (await relay1.write(1)) {
+                db.saveDeviceState(dev.id, { on: false, lastSoftTripKey: currentState.softTripPendingKey, softTripPendingKey: null });
+              } else logger.error(`No se pudo regresar el selector a NC en ${dev.name}; se reintentará.`, null, 'CTRL');
+              continue;
+            } else if (isTransferSwitch && target.shouldSoftTrip && dev.pin != null) {
               logger.info(`[Conmutador Transferencia] Emitiendo pulso de desconexión activa (Soft Trip) en ${dev.name} (Pin ${dev.pin}) para botar retención local...`, 'CTRL');
               db.writeDeviceLog(dev.id, `Pulso de desconexión activa (Soft Trip) emitido en Pin ${dev.pin} para botar retención local.`);
-              await relay1.write(0); // Energizar selector (abre contacto NC y tumba la bobina del contactor)
+              if (!await relay1.write(0)) { logger.error(`No se pudo iniciar soft trip en ${dev.name}; se conserva estado previo.`, null, 'CTRL'); continue; }
+              db.saveDeviceState(dev.id, { softTripPendingKey: target.softTripKey });
               await new Promise(resolve => setTimeout(resolve, 2000));
-              await relay1.write(1); // Regresar selector a NC
-              logger.info(`[Conmutador Transferencia] Selector regresó a NC en ${dev.name}. Botonera física local habilitada para rearme manual.`, 'CTRL');
-              db.saveDeviceState(dev.id, { on: false });
+              const released = await relay1.write(1); // Regresar selector a NC
+              if (released) {
+                logger.info(`[Conmutador Transferencia] Selector regresó a NC en ${dev.name}. Botonera física local habilitada para rearme manual.`, 'CTRL');
+                db.saveDeviceState(dev.id, { on: false, lastSoftTripKey: target.softTripKey, softTripPendingKey: null });
+              } else logger.error(`No se pudo regresar el selector a NC en ${dev.name}; se conserva estado previo.`, null, 'CTRL');
             } else if (dev.pin != null && (target.fan !== currentState.on || !relay1.hasBeenWritten)) {
               // 3. Apagar Relevador 1 (Selector / Ventilador) a NC
               logger.info(`Cambiando ${namePin1} de ${dev.name} (Pin ${dev.pin}) a APAGADO (Retorno a NC / Local)`, 'CTRL');
               db.writeDeviceLog(dev.id, `${namePin1} cambiado a APAGADO (Pin ${dev.pin})`);
-              await relay1.write(1);
-              db.saveDeviceState(dev.id, { on: false });
+              if (await relay1.write(1)) db.saveDeviceState(dev.id, { on: false });
+              else logger.error(`No se pudo aplicar ${namePin1} en ${dev.name}; se conserva estado previo y se reintentará.`, null, 'CTRL');
             }
 
           } else {
@@ -448,8 +430,8 @@ export const controller = {
             if (dev.pin != null && (target.fan !== currentState.on || !relay1.hasBeenWritten)) {
               logger.info(`Cambiando ${namePin1} de ${dev.name} (Pin ${dev.pin}) a ${target.fan ? 'ENCENDIDO' : 'APAGADO'}`, 'CTRL');
               db.writeDeviceLog(dev.id, `${namePin1} cambiado a ${target.fan ? 'ENCENDIDO' : 'APAGADO'} (Pin ${dev.pin})`);
-              await relay1.write(target.fan ? 0 : 1);
-              db.saveDeviceState(dev.id, { on: target.fan });
+              if (await relay1.write(target.fan ? 0 : 1)) db.saveDeviceState(dev.id, { on: target.fan });
+              else { logger.error(`No se pudo aplicar ${namePin1} en ${dev.name}; se conserva estado previo y se reintentará.`, null, 'CTRL'); continue; }
 
               if (target.fan && target.compressor) {
                 const powerOnWait = Number(dev.power_on_wait || (isTransferSwitch ? 2 : 0));
@@ -464,7 +446,7 @@ export const controller = {
             if (dev.compressorPin != null && (target.compressor !== currentState.compressorOn || !relay2.hasBeenWritten)) {
               logger.info(`Cambiando ${namePin2} de ${dev.name} (Pin ${dev.compressorPin}) a ${target.compressor ? 'ENCENDIDO' : 'APAGADO'}`, 'CTRL');
               db.writeDeviceLog(dev.id, `${namePin2} cambiado a ${target.compressor ? 'ENCENDIDO' : 'APAGADO'} (Pin ${dev.compressorPin})`);
-              await relay2.write(target.compressor ? 0 : 1);
+              if (!await relay2.write(target.compressor ? 0 : 1)) { logger.error(`No se pudo aplicar ${namePin2} en ${dev.name}; se conserva estado previo y se reintentará.`, null, 'CTRL'); continue; }
               
               const extraState = { compressorOn: target.compressor };
               if (!target.compressor) {
@@ -488,7 +470,7 @@ export const controller = {
             db.writeDeviceLog(dev.id, `Dispositivo cambiado a ${targetOn ? 'ENCENDIDO' : 'APAGADO'} (Pin ${dev.pin})`);
             
             if (targetOn) {
-              await relay.write(0);
+              if (!await relay.write(0)) { logger.error(`No se pudo aplicar salida de ${dev.name}; se conserva estado previo y se reintentará.`, null, 'CTRL'); continue; }
               db.saveDeviceState(dev.id, { on: true });
               
               const powerOnWait = Number(dev.power_on_wait || 0);
@@ -497,7 +479,7 @@ export const controller = {
                 await new Promise(resolve => setTimeout(resolve, powerOnWait * 1000));
               }
             } else {
-              await relay.write(1);
+              if (!await relay.write(1)) { logger.error(`No se pudo aplicar salida de ${dev.name}; se conserva estado previo y se reintentará.`, null, 'CTRL'); continue; }
               db.saveDeviceState(dev.id, { on: false, lastTurnedOff: new Date().toISOString(), lastCompressorOff: Date.now() });
               await new Promise(resolve => setTimeout(resolve, 500));
             }

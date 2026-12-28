@@ -1,4 +1,5 @@
 import fs from 'fs';
+import { randomUUID } from 'node:crypto';
 import path from 'path';
 import moment from 'moment-timezone';
 import config from './config.js';
@@ -59,8 +60,9 @@ export const db = {
           manifest: parsed.manifest || { gatewayId: config.GATEWAY_ID, devices: [] },
           deviceStates: parsed.deviceStates || {},
           schedules: parsed.schedules || [],
-          offlineTelemetry: parsed.offlineTelemetry || []
+          offlineTelemetry: (Array.isArray(parsed.offlineTelemetry) ? parsed.offlineTelemetry : []).map(record => ({ ...record, queueId: record?.queueId || randomUUID() }))
         };
+        if (Array.isArray(parsed.offlineTelemetry) && parsed.offlineTelemetry.some(record => !record?.queueId)) db.save();
         logger.info(`Base de datos cargada con éxito: ${dataStore.manifest.devices.length} dispositivos mapeados en el manifiesto.`, 'DB');
       } else {
         logger.warn(`No se encontró el archivo de base de datos en ${config.JSON_DB_PATH}. Creando una base de datos nueva limpia.`, 'DB');
@@ -106,10 +108,32 @@ export const db = {
    * Overwrites the device manifest and active schedules.
    */
   saveManifest: (manifestData) => {
-    if (!manifestData) return;
-    
+    const validDevices = Array.isArray(manifestData?.devices) && manifestData.devices.every(
+      dev => dev && typeof dev === 'object' && typeof dev.id === 'string' && dev.id.trim() &&
+        (dev.schedules == null || Array.isArray(dev.schedules))
+    );
+    if (!validDevices || (manifestData.gatewayId != null && manifestData.gatewayId !== config.GATEWAY_ID) ||
+        new Set(manifestData.devices.map(dev => dev.id)).size !== manifestData.devices.length) {
+      logger.error('Manifiesto inválido: se conserva la última configuración local.', null, 'DB');
+      return false;
+    }
     const oldDevices = dataStore.manifest.devices || [];
-    const newDevices = manifestData.devices || [];
+    const newDevices = manifestData.devices;
+    // Never hot-remap an existing physical output; the old pin may still be energized.
+    const route = dev => [
+      dev.pin == null ? null : Number(dev.pin),
+      dev.compressorPin == null ? null : Number(dev.compressorPin),
+      dev.device_id ?? null,
+      dev.active_high ? false : dev.active_low !== false
+    ];
+    const remap = newDevices.find(dev => {
+      const old = oldDevices.find(d => d.id === dev.id);
+      return old && JSON.stringify(route(old)) !== JSON.stringify(route(dev));
+    });
+    if (remap) {
+      logger.error(`Cambio de salida física en ${remap.id} bloqueado: requiere transición de mantenimiento confirmada. Se conserva el manifiesto local.`, null, 'DB');
+      return false;
+    }
     const nowStr = moment().tz(config.TIMEZONE).format(config.DATE_TIME_FORMAT);
     
     // Apagar relevadores de dispositivos que fueron removidos o desvinculados del manifiesto
@@ -225,6 +249,7 @@ export const db = {
 
     db.save();
     logger.success(`Manifiesto sincronizado: ${dataStore.manifest.devices.length} dispositivos, ${dataStore.schedules.length} calendarios registrados.`, 'DB');
+    return true;
   },
 
   /**
@@ -267,7 +292,7 @@ export const db = {
     };
 
     // Mitigación de desgaste de tarjeta SD: Solo guardar físicamente en disco ante cambios de estado críticos.
-    const criticalKeys = ['on', 'compressorOn', 'manual_on', 'manual_date', 'lastActiveSetpoint', 'lastTurnedOff', 'lastCompressorOff'];
+    const criticalKeys = ['on', 'compressorOn', 'manual_on', 'manual_date', 'lastActiveSetpoint', 'lastTurnedOff', 'lastCompressorOff', 'lastSoftTripKey', 'softTripPendingKey'];
     const hasCriticalChange = Object.keys(state).some(key => {
       return criticalKeys.includes(key) && oldState[key] !== state[key];
     });
@@ -288,15 +313,20 @@ export const db = {
    * Appends telemetry records to the offline queue with batch disk saving.
    */
   queueTelemetry: (telemetryRecord) => {
-    const MAX_OFFLINE_TELEMETRY = 500;
+    const MAX_OFFLINE_TELEMETRY = config.MAX_OFFLINE_TELEMETRY || 500;
     
     // Trim oldest records if buffer is full to prevent storage exhaustion
     if (dataStore.offlineTelemetry.length >= MAX_OFFLINE_TELEMETRY) {
-      dataStore.offlineTelemetry = dataStore.offlineTelemetry.slice(-Math.floor(MAX_OFFLINE_TELEMETRY * 0.8));
+      const keep = Math.floor(MAX_OFFLINE_TELEMETRY * 0.8);
+      const dropped = dataStore.offlineTelemetry.length - keep;
+      dataStore.offlineTelemetry = keep ? dataStore.offlineTelemetry.slice(-keep) : [];
+      logger.warn(`Cola offline llena: se descartaron ${dropped} registros antiguos; revisar almacenamiento y conectividad.`, 'DB');
     }
 
+    const queueId = telemetryRecord.queueId || randomUUID();
     dataStore.offlineTelemetry.push({
       ...telemetryRecord,
+      queueId,
       queuedAt: new Date().toISOString()
     });
 
@@ -311,7 +341,8 @@ export const db = {
     } else {
       scheduleTelemetrySave();
     }
-    logger.warn(`Modo fuera de línea: telemetría en cola. Total en cola: ${dataStore.offlineTelemetry.length}`, 'DB');
+    logger.debug(`Telemetría en cola. Total en cola: ${dataStore.offlineTelemetry.length}`, 'DB');
+    return queueId;
   },
 
   /**
@@ -331,6 +362,15 @@ export const db = {
    */
   getQueuedTelemetry: () => {
     return dataStore.offlineTelemetry;
+  },
+
+  /** Removes only the exact records that were accepted, never newly queued records. */
+  removeQueuedTelemetryByIds: (ids) => {
+    const selected = new Set(ids);
+    dataStore.offlineTelemetry = dataStore.offlineTelemetry.filter(record => !selected.has(record.queueId));
+    unsavedTelemetryCount += selected.size;
+    if (unsavedTelemetryCount >= MAX_UNSAVED_TELEMETRY) db.flushQueuedTelemetrySync();
+    else scheduleTelemetrySave();
   },
 
   /**
