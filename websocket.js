@@ -139,8 +139,14 @@ export const wsClient = {
     
     if (ws) {
       try {
-        ws.removeAllListeners();
-        ws.terminate();
+        const retiredSocket = ws;
+        retiredSocket.removeAllListeners();
+        // terminate() can emit an asynchronous error while CONNECTING.
+        // Retired sockets must not crash the gateway or alter the new connection.
+        retiredSocket.on('error', (err) => {
+          logger.debug('Error al cerrar WebSocket anterior:', err.message || err, 'NET');
+        });
+        retiredSocket.terminate();
       } catch (err) {
         logger.debug('Error terminando socket:', err);
       }
