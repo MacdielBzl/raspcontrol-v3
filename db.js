@@ -17,6 +17,7 @@ let dataStore = {
   rejectedTelemetry: []
 };
 let recoveryRequired = false;
+let persistencePending = false;
 const backupPath = config.JSON_DB_PATH + '.bak';
 function validStore(parsed) {
   return parsed && Array.isArray(parsed.manifest?.devices) &&
@@ -109,7 +110,7 @@ export const db = {
 
   /** Atomic primary replacement with validated last-known-good backup. */
   save: () => {
-    if (recoveryRequired) return false;
+    if (recoveryRequired) { persistencePending = true; return false; }
     const tempPath = config.JSON_DB_PATH + '.tmp';
     try {
       const dataStr = JSON.stringify(dataStore, null, 2);
@@ -132,9 +133,11 @@ export const db = {
         }
       }
       fs.renameSync(tempPath, config.JSON_DB_PATH);
+      persistencePending = false;
       logger.debug('Base de datos guardada de forma atómica en disco.', 'DB');
       return true;
     } catch (error) {
+      persistencePending = true;
       logger.error('Fallo al guardar base local; se conserva la copia previa.', error, 'DB');
       return false;
     }
@@ -143,6 +146,9 @@ export const db = {
   /**
    * Overwrites the device manifest and active schedules.
    */
+  hasPendingPersistence: () => persistencePending,
+  retryPendingPersistence: () => !persistencePending || (!recoveryRequired && db.save()),
+
   saveManifest: async (manifestData) => {
     const validDevices = Array.isArray(manifestData?.devices) && manifestData.devices.every(
       dev => dev && typeof dev === 'object' && typeof dev.id === 'string' && dev.id.trim() &&
@@ -355,14 +361,13 @@ export const db = {
     };
 
     // Mitigación de desgaste de tarjeta SD: Solo guardar físicamente en disco ante cambios de estado críticos.
-    const criticalKeys = ['lastCommandRequestedAt', 'pendingRemoval', 'on', 'compressorOn', 'manual_on', 'manual_date', 'lastActiveSetpoint', 'lastTurnedOff', 'lastCompressorOff', 'lastSoftTripKey', 'softTripPendingKey'];
+    const criticalKeys = ['lastCommandRequestedAt', 'pendingRemoval', 'mode', 'on', 'compressorOn', 'manual_on', 'manual_date', 'lastActiveSetpoint', 'lastTurnedOff', 'lastCompressorOff', 'lastSoftTripKey', 'softTripPendingKey'];
     const hasCriticalChange = Object.keys(state).some(key => {
       return criticalKeys.includes(key) && oldState[key] !== state[key];
     });
 
-    if (hasCriticalChange) {
-      db.save();
-    }
+    if (hasCriticalChange) return db.save();
+    return !persistencePending;
   },
 
   /**

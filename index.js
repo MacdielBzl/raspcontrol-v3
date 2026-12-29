@@ -10,6 +10,15 @@ let controlInterval = null;
 let telemetryInterval = null;
 let energyInterval = null;
 let manifestInterval = null;
+const runningJobs = new Set();
+// Periodic failures stay local to the failing job; slow reads do not pile up.
+async function runJob(name, task) {
+  if (isShuttingDown || runningJobs.has(name)) return;
+  runningJobs.add(name);
+  try { await task(); }
+  catch(error) { logger.error('Periodic job failed: ' + name,error,'SYS'); }
+  finally { runningJobs.delete(name); }
+}
 
 async function runEnergyLoop() {
   try {
@@ -47,32 +56,32 @@ async function start() {
     // 5. Start recurring interval task loops
     logger.info(`Iniciando tareas de intervalo del lazo de control: ejecutándose cada ${config.CONTROL_LOOP_INTERVAL_MS / 1000}s.`, 'SYS');
     controlInterval = setInterval(() => {
-      controller.run();
+      void runJob('control', () => controller.run());
     }, config.CONTROL_LOOP_INTERVAL_MS);
 
     logger.info(`Iniciando tareas de intervalo de carga de telemetría: ejecutándose cada ${config.TELEMETRY_INTERVAL_MS / 1000}s.`, 'SYS');
     telemetryInterval = setInterval(() => {
-      controller.reportTelemetry();
+      void runJob('telemetry', () => controller.reportTelemetry());
     }, config.TELEMETRY_INTERVAL_MS);
 
     logger.info(`Iniciando tareas de intervalo de lectura de energía: ejecutándose cada ${config.ENERGY_INTERVAL_MS / 1000}s.`, 'SYS');
     energyInterval = setInterval(() => {
-      runEnergyLoop();
+      void runJob('energy', runEnergyLoop);
     }, config.ENERGY_INTERVAL_MS);
 
     logger.info(`Iniciando tareas de sincronización de manifiesto: ejecutándose cada ${config.MANIFEST_SYNC_INTERVAL_MS / 1000}s.`, 'SYS');
     manifestInterval = setInterval(() => {
-      wsClient.requestManifest();
+      void runJob('manifest', () => wsClient.requestManifest());
     }, config.MANIFEST_SYNC_INTERVAL_MS);
 
     // Initial telemetry report after connection established (approx delay)
     setTimeout(() => {
-      controller.reportTelemetry();
+      void runJob('telemetry', () => controller.reportTelemetry());
     }, 5000);
 
     // Initial energy report after connection established (approx delay)
     setTimeout(() => {
-      runEnergyLoop();
+      void runJob('energy', runEnergyLoop);
     }, 10000);
 
   } catch (error) {

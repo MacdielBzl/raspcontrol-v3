@@ -1,400 +1,160 @@
-/**
- * Honeywell Thermostat Modbus RTU/TCP Controller (ESM Version)
- * 
- * Permite usar el termostato Honeywell como un sensor de temperatura
- * y como actuador (forzar encendido/apagado de compresores o cambiar setpoint)
- * soportando Modbus TCP (red) y Modbus RTU (Puerto Serie RS485).
- */
+
+/** Honeywell thermostat via Modbus TCP / RTU. Never simulate a native driver failure. */
 import net from 'net';
 import logger from './logger.js';
 
-let Modbus = null;
-let SerialPort = null;
-let isModbusAvailable = false;
-
+const mock = process.platform === 'win32' || process.env?.HARDWARE_MODE === 'MOCK';
+let TCPClient, RTUClient, SerialPort;
 try {
-  // Dynamic import since these are optional/platform-specific dependencies
-  Modbus = await import('jsmodbus');
-  const serialportModule = await import('serialport');
-  SerialPort = serialportModule.SerialPort;
-  isModbusAvailable = true;
-} catch (e) {
-  // Silent fallback to Mock mode if packages are not installed or compiled on this host
-}
+  const modbus = await import('jsmodbus');
+  TCPClient = modbus.client?.TCP || modbus.default?.client?.TCP;
+  RTUClient = modbus.client?.RTU || modbus.default?.client?.RTU;
+} catch (error) { logger.warn('jsmodbus unavailable: ' + error.message, 'HW'); }
+try { SerialPort = (await import('serialport')).SerialPort; }
+catch (error) { logger.warn('serialport unavailable: ' + error.message, 'HW'); }
+const isModbusAvailable = Boolean(TCPClient && RTUClient && SerialPort);
 
-// Configuración de registros estándar Honeywell Modbus
-export const REGISTERS = {
-  ROOM_TEMP: 0x0066,       // Temperatura ambiente (Input/Holding Register - Generalmente en décimas 235 = 23.5°C)
-  SYSTEM_MODE: 0x0067,     // Modo de Clima (0 = Off, 1 = Heat, 2 = Cool, 3 = Auto)
-  FAN_MODE: 0x0068,        // Modo de Ventilador (0 = Auto, 1 = On)
-  COOL_SETPOINT: 0x0069,   // Setpoint para enfriamiento
-  HEAT_SETPOINT: 0x006A,   // Setpoint para calefacción
-  RELAY_STATUS: 0x0070     // Estado físico de relevadores (Modbus Coil o Holding Register)
-};
-
-// Cola de promesas secuenciales (FIFO) para sincronizar acceso concurrente al bus serial RS-485
-const portQueues = new Map();
-
+export const REGISTERS = { ROOM_TEMP: 0x0066, SYSTEM_MODE: 0x0067, FAN_MODE: 0x0068, COOL_SETPOINT: 0x0069, HEAT_SETPOINT: 0x006A, RELAY_STATUS: 0x0070 };
+const queues = new Map();
 export function withSerialLock(portPath, taskFn) {
   const key = portPath || 'default';
-  const previousPromise = portQueues.get(key) || Promise.resolve();
-
-  const currentPromise = (async () => {
-    try {
-      await previousPromise;
-    } catch {}
-    return await taskFn();
-  })();
-
-  // Encadenar la finalización para el siguiente llamador
-  portQueues.set(key, currentPromise.catch(() => {}));
-  return currentPromise;
+  const current = (queues.get(key) || Promise.resolve()).then(taskFn);
+  const tail = current.catch(() => {});
+  queues.set(key, tail);
+  void tail.then(() => { if (queues.get(key) === tail) queues.delete(key); });
+  return current;
 }
 
-/**
- * Cliente Modbus TCP Honeywell
- */
+async function deadline(task, ms, description) {
+  let timer;
+  try {
+    return await Promise.race([Promise.resolve().then(task), new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(description + ' timeout')), ms);
+    })]);
+  } finally { clearTimeout(timer); }
+}
+function temperature(response) {
+  const raw = response?.response?.body?.valuesAsArray?.[0];
+  if (!Number.isInteger(raw) || raw < 0 || raw > 65535) return 999;
+  return raw / 10;
+}
+function validSetpoint(value) {
+  const raw = Math.round(Number(value) * 10);
+  return Number.isInteger(raw) && raw >= 0 && raw <= 65535 ? raw : null;
+}
+// A write response must come from the Modbus library; no read-back is required.
+function confirmedWrite(response, address, value) {
+  const body = response?.response?.body;
+  if (body?.address !== address || body?.value !== value) throw new Error('Missing or mismatched Modbus write response');
+  return true;
+}
+
 export class HoneywellModbusTCPClient {
-  constructor(host, port = 502, unitId = 1) {
-    this.host = host;
-    this.port = port;
-    this.unitId = unitId;
-    this.socket = null;
-    this.client = null;
-  }
-
+  constructor(host, port=502, unitId=1) { Object.assign(this,{host,port,unitId,socket:null,client:null,connected:false}); }
   async connect() {
-    if (!isModbusAvailable || process.platform === 'win32') return true;
-    
-    // Si la conexión ya existe y es válida, la reutilizamos
-    if (this.socket && this.client && !this.socket.destroyed && this.socket.writable) {
-      return true;
-    }
-    
+    if (mock) return true;
+    if (!TCPClient) throw new Error('Modbus TCP library unavailable');
+    if (this.connected && this.socket && this.client && !this.socket.destroyed && this.socket.writable) return true;
     this.cleanup();
-
-    return new Promise((resolve, reject) => {
-      let finished = false;
-      this.socket = new net.Socket();
-
-      const timeout = setTimeout(() => {
-        if (!finished) {
-          finished = true;
-          this.cleanup();
-          reject(new Error(`Timeout de conexión Modbus TCP a ${this.host}:${this.port}`));
-        }
-      }, 4000);
-      
-      const TCPClient = Modbus.client?.TCP || Modbus.default?.client?.TCP || Modbus.client;
-      this.client = new TCPClient(this.socket, this.unitId);
-
-      this.socket.on('connect', () => {
-        if (!finished) {
-          finished = true;
-          clearTimeout(timeout);
-          resolve(true);
-        }
-      });
-
-      this.socket.on('error', (err) => {
-        if (!finished) {
-          finished = true;
-          clearTimeout(timeout);
-          this.cleanup();
-          reject(err);
-        }
-      });
-
-      this.socket.on('close', () => {
-        this.cleanup();
-      });
-
-      this.socket.on('end', () => {
-        this.cleanup();
-      });
-
-      this.socket.connect({ host: this.host, port: this.port });
+    const socket = new net.Socket();
+    this.socket = socket;
+    try {
+      await deadline(() => new Promise((resolve,reject) => {
+        // Attach before constructing the protocol client or starting the connection.
+        socket.on('error', error => {
+          if (this.socket === socket) { this.cleanup(); reject(error); }
+        });
+        socket.on('close', () => {
+          if (this.socket === socket) { this.cleanup(); reject(new Error('TCP closed')); }
+        });
+        socket.on('end', () => {
+          if (this.socket === socket) { this.cleanup(); reject(new Error('TCP ended')); }
+        });
+        socket.on('connect', () => { if (this.socket === socket) resolve(); });
+        this.client = new TCPClient(socket,this.unitId,2500);
+        socket.connect({host:this.host,port:this.port});
+      }),4000,'Modbus TCP connect');
+      if (this.socket !== socket) throw new Error('TCP closed during connect');
+      this.connected=true;
+      return true;
+    } catch (error) { if (this.socket===socket) this.cleanup(); throw error; }
+  }
+  cleanup() {
+    const socket=this.socket;
+    this.socket=null;this.client=null;this.connected=false;
+    if (socket) {
+      // Do not remove the error listener: destroy can emit an error later.
+      try { socket.destroy(); } catch (error) { logger.warn('TCP cleanup: '+error.message,'HW'); }
+    }
+  }
+  async operation(task, fallback) {
+    return withSerialLock('tcp:'+this.host+':'+this.port+':'+this.unitId, async()=>{
+      try {
+        await this.connect();
+        const client=this.client;
+        const result=await deadline(()=>task(client),3000,'Modbus TCP request');
+        if (!this.connected || this.client!==client) throw new Error('TCP connection lost');
+        return result;
+      } catch (error) { this.cleanup();logger.error('Modbus TCP operation failed',error,'HW');return fallback; }
     });
   }
-
-  cleanup() {
-    if (this.socket) {
-      try { 
-        this.socket.removeAllListeners();
-        this.socket.destroy(); 
-      } catch (e) {}
-    }
-    this.socket = null;
-    this.client = null;
-  }
-
-  async readTemperature() {
-    if (!isModbusAvailable || process.platform === 'win32') {
-      return 22.0 + Math.random() * 2.0;
-    }
-
-    try {
-      await this.connect();
-      const readPromise = this.client.readHoldingRegisters(REGISTERS.ROOM_TEMP, 1);
-      const timeoutPromise = new Promise((_, reject) => 
-        setTimeout(() => reject(new Error('Timeout de lectura de registros Modbus TCP')), 3000)
-      );
-
-      const response = await Promise.race([readPromise, timeoutPromise]);
-
-      if (response && response.response && response.response.body && response.response.body.valuesAsArray.length > 0) {
-        const rawVal = response.response.body.valuesAsArray[0];
-        return typeof rawVal === 'number' && !isNaN(rawVal) ? rawVal / 10.0 : 999;
-      }
-      throw new Error('No data received');
-    } catch (err) {
-      this.cleanup(); // Liberar socket dañado para forzar reconexión la próxima vez
-      logger.error(`[Error Modbus TCP] Fallo al leer la temperatura desde ${this.host}:`, err.message, 'HW');
-      return 999;
-    }
-  }
-
-  async writeSystemMode(isOn) {
-    const mode = isOn ? 2 : 0;
-    if (!isModbusAvailable || process.platform === 'win32') {
-      logger.hw(`[SIMULACIÓN Modbus TCP] Escribiendo modo de sistema (SYSTEM_MODE) a ${mode} en ${this.host}`, 'HW');
-      return true;
-    }
-
-    try {
-      await this.connect();
-      const writePromise = this.client.writeSingleRegister(REGISTERS.SYSTEM_MODE, mode);
-      const timeoutPromise = new Promise((_, reject) => 
-        setTimeout(() => reject(new Error('Timeout de escritura Modbus TCP')), 3000)
-      );
-
-      await Promise.race([writePromise, timeoutPromise]);
-      return true;
-    } catch (err) {
-      this.cleanup(); // Liberar socket dañado
-      logger.error(`[Error Modbus TCP] Fallo al escribir el modo de sistema en ${this.host}:`, err.message, 'HW');
-      return false;
-    }
-  }
-
-  async writeSetpoint(tempCelsius) {
-    const rawVal = Math.round(Number(tempCelsius) * 10);
-    if (isNaN(rawVal)) return false;
-
-    if (!isModbusAvailable || process.platform === 'win32') {
-      logger.hw(`[SIMULACIÓN Modbus TCP] Escribiendo Setpoint a ${tempCelsius}°C (${rawVal}) en ${this.host}`, 'HW');
-      return true;
-    }
-
-    try {
-      await this.connect();
-      const writePromise = this.client.writeSingleRegister(REGISTERS.COOL_SETPOINT, rawVal);
-      const timeoutPromise = new Promise((_, reject) => 
-        setTimeout(() => reject(new Error('Timeout de escritura de setpoint Modbus TCP')), 3000)
-      );
-
-      await Promise.race([writePromise, timeoutPromise]);
-      return true;
-    } catch (err) {
-      this.cleanup();
-      logger.error(`[Error Modbus TCP] Fallo al escribir setpoint en ${this.host}:`, err.message, 'HW');
-      return false;
-    }
-  }
+  async readTemperature() { if(mock)return 22+Math.random()*2;return this.operation(async c=>temperature(await c.readHoldingRegisters(REGISTERS.ROOM_TEMP,1)),999); }
+  async writeSystemMode(on) { if(mock)return true;return this.operation(async c=>confirmedWrite(await c.writeSingleRegister(REGISTERS.SYSTEM_MODE,on?2:0),REGISTERS.SYSTEM_MODE,on?2:0),false); }
+  async writeSetpoint(value) { const raw=validSetpoint(value);if(raw===null)return false;if(mock)return true;return this.operation(async c=>confirmedWrite(await c.writeSingleRegister(REGISTERS.COOL_SETPOINT,raw),REGISTERS.COOL_SETPOINT,raw),false); }
 }
 
-/**
- * Cliente Modbus RTU Honeywell (Puerto Serie RS485)
- * Espera una configuración en formato: "/dev/ttyUSB0:1" (puerto:slaveId)
- */
 export class HoneywellModbusRTUClient {
   constructor(connectionString) {
-    const parts = connectionString.split(':');
-    this.path = parts[0]; // ej: /dev/ttyUSB0
-    this.slaveId = parts.length > 1 ? parseInt(parts[1], 10) : 1;
-    this.serialport = null;
-    this.client = null;
+    const parts=connectionString.split(':');
+    this.path=parts[0];this.slaveId=parts.length>1?Number(parts[1]):1;this.serialport=null;this.client=null;this.transportFailed=false;
   }
-
   async connect() {
-    if (!isModbusAvailable || process.platform === 'win32') return true;
-    
-    // Si el puerto serie ya está abierto, lo reutilizamos
-    if (this.serialport && this.serialport.isOpen) {
+    if(mock)return true;
+    if(!RTUClient || !SerialPort)throw new Error('Modbus RTU library unavailable');
+    if(this.serialport?.isOpen && this.client && !this.transportFailed)return true;
+    await this.cleanup();
+    const port=new SerialPort({path:this.path,baudRate:9600,dataBits:8,stopBits:1,parity:'none',autoOpen:false});
+    this.serialport=port;this.transportFailed=false;
+    try {
+      await deadline(()=>new Promise((resolve,reject)=>{
+        port.on('error',error=>{ if(this.serialport===port){this.transportFailed=true;reject(error);} });
+        port.on('close',()=>{ if(this.serialport===port){this.transportFailed=true;reject(new Error('Serial port closed'));} });
+        this.client=new RTUClient(port,this.slaveId,2500);
+        port.open(error=>{
+          // A timed-out open can finish after the port was retired.
+          if(this.serialport!==port){ if(port.isOpen) void closePort(port);return; }
+          if(error)reject(error);else resolve();
+        });
+      }),4000,'Modbus RTU open');
+      if(this.transportFailed || this.serialport!==port)throw new Error('Serial port unavailable');
       return true;
-    }
-    
-    this.cleanup();
-
-    return new Promise((resolve, reject) => {
-      let finished = false;
-      const timeout = setTimeout(() => {
-        if (!finished) {
-          finished = true;
-          this.cleanup();
-          reject(new Error(`Timeout de conexión Modbus RTU en ${this.path}`));
-        }
-      }, 4000);
-
-      try {
-        this.serialport = new SerialPort({
-          path: this.path,
-          baudRate: 9600,
-          dataBits: 8,
-          stopBits: 1,
-          parity: 'none',
-          autoOpen: false
-        });
-
-        const RTUClient = Modbus.client?.RTU || Modbus.default?.client?.RTU || Modbus.client;
-        this.client = new RTUClient(this.serialport, this.slaveId);
-
-        this.serialport.open((err) => {
-          if (!finished) {
-            finished = true;
-            clearTimeout(timeout);
-            if (err) {
-              this.cleanup();
-              reject(err);
-            } else {
-              resolve(true);
-            }
-          }
-        });
-
-        this.serialport.on('close', () => {
-          this.cleanup();
-        });
-
-        this.serialport.on('error', () => {
-          this.cleanup();
-        });
-      } catch (err) {
-        if (!finished) {
-          finished = true;
-          clearTimeout(timeout);
-          reject(err);
-        }
-      }
-    });
+    } catch(error){await this.cleanup();throw error;}
   }
-
-  cleanup() {
-    if (this.serialport) {
-      if (this.serialport.isOpen) {
-        try { this.serialport.close(); } catch (e) {}
-      }
-    }
-    this.serialport = null;
-    this.client = null;
+  async cleanup() {
+    const port=this.serialport;this.serialport=null;this.client=null;
+    if(port?.isOpen)await closePort(port);
   }
-
-  async readTemperature() {
-    if (!isModbusAvailable || process.platform === 'win32') {
-      return 21.0 + Math.random() * 3.0;
-    }
-
-    return await withSerialLock(this.path, async () => {
+  async operation(task,fallback) {
+    return withSerialLock(this.path,async()=>{
       try {
         await this.connect();
-        const readPromise = this.client.readHoldingRegisters(REGISTERS.ROOM_TEMP, 1);
-        const timeoutPromise = new Promise((_, reject) => 
-          setTimeout(() => reject(new Error('Timeout de lectura Modbus RTU')), 3000)
-        );
-
-        const response = await Promise.race([readPromise, timeoutPromise]);
-
-        if (response && response.response && response.response.body && response.response.body.valuesAsArray.length > 0) {
-          const rawVal = response.response.body.valuesAsArray[0];
-          return typeof rawVal === 'number' && !isNaN(rawVal) ? rawVal / 10.0 : 999;
-        }
-        throw new Error('No data received');
-      } catch (err) {
-        this.cleanup(); // Liberar puerto serie dañado
-        logger.error(`[Error Modbus RTU] Fallo al leer la temperatura desde ${this.path} (Esclavo ${this.slaveId}):`, err.message, 'HW');
-        return 999;
-      }
+        const client=this.client;
+        const result=await deadline(()=>task(client),3000,'Modbus RTU request');
+        if(this.transportFailed || this.client!==client)throw new Error('Serial connection lost');
+        return result;
+      } catch(error){logger.error('Modbus RTU operation failed',error,'HW');return fallback;}
+      finally {await this.cleanup();}
     });
   }
-
-  async writeSystemMode(isOn) {
-    const mode = isOn ? 2 : 0;
-    if (!isModbusAvailable || process.platform === 'win32') {
-      logger.hw(`[SIMULACIÓN Modbus RTU] Escribiendo modo de sistema (SYSTEM_MODE) a ${mode} en ${this.path} (Esclavo ${this.slaveId})`, 'HW');
-      return true;
-    }
-
-    return await withSerialLock(this.path, async () => {
-      try {
-        await this.connect();
-        const writePromise = this.client.writeSingleRegister(REGISTERS.SYSTEM_MODE, mode);
-        const timeoutPromise = new Promise((_, reject) => 
-          setTimeout(() => reject(new Error('Timeout de escritura Modbus RTU')), 3000)
-        );
-
-        await Promise.race([writePromise, timeoutPromise]);
-        return true;
-      } catch (err) {
-        this.cleanup(); // Liberar puerto serie dañado
-        logger.error(`[Error Modbus RTU] Fallo al escribir el modo de sistema en ${this.path}:`, err.message, 'HW');
-        return false;
-      }
-    });
-  }
-
-  async writeSetpoint(tempCelsius) {
-    const rawVal = Math.round(Number(tempCelsius) * 10);
-    if (isNaN(rawVal)) return false;
-
-    if (!isModbusAvailable || process.platform === 'win32') {
-      logger.hw(`[SIMULACIÓN Modbus RTU] Escribiendo Setpoint a ${tempCelsius}°C (${rawVal}) en ${this.path} (Esclavo ${this.slaveId})`, 'HW');
-      return true;
-    }
-
-    return await withSerialLock(this.path, async () => {
-      try {
-        await this.connect();
-        const writePromise = this.client.writeSingleRegister(REGISTERS.COOL_SETPOINT, rawVal);
-        const timeoutPromise = new Promise((_, reject) => 
-          setTimeout(() => reject(new Error('Timeout de escritura de setpoint Modbus RTU')), 3000)
-        );
-
-        await Promise.race([writePromise, timeoutPromise]);
-        return true;
-      } catch (err) {
-        this.cleanup();
-        logger.error(`[Error Modbus RTU] Fallo al escribir setpoint en ${this.path}:`, err.message, 'HW');
-        return false;
-      }
-    });
-  }
+  async readTemperature(){if(mock)return 21+Math.random()*3;return this.operation(async c=>temperature(await c.readHoldingRegisters(REGISTERS.ROOM_TEMP,1)),999);}
+  async writeSystemMode(on){if(mock)return true;return this.operation(async c=>confirmedWrite(await c.writeSingleRegister(REGISTERS.SYSTEM_MODE,on?2:0),REGISTERS.SYSTEM_MODE,on?2:0),false);}
+  async writeSetpoint(value){const raw=validSetpoint(value);if(raw===null)return false;if(mock)return true;return this.operation(async c=>confirmedWrite(await c.writeSingleRegister(REGISTERS.COOL_SETPOINT,raw),REGISTERS.COOL_SETPOINT,raw),false);}
 }
-
-// Pool de conexiones/clientes persistentes para evitar sobrecarga
-const tcpClientsPool = {};
-const rtuClientsPool = {};
-
-export function getModbusTCPClient(host, port = 502, unitId = 1) {
-  const key = `${host}:${port}:${unitId}`;
-  if (!tcpClientsPool[key]) {
-    tcpClientsPool[key] = new HoneywellModbusTCPClient(host, port, unitId);
-  }
-  return tcpClientsPool[key];
+async function closePort(port) {
+  try { await deadline(()=>new Promise((resolve,reject)=>port.close(error=>error?reject(error):resolve())),2000,'Serial close'); }
+  catch(error){logger.warn('Serial close failed: '+error.message,'HW');}
 }
-
-export function getModbusRTUClient(connectionString) {
-  if (!rtuClientsPool[connectionString]) {
-    rtuClientsPool[connectionString] = new HoneywellModbusRTUClient(connectionString);
-  }
-  return rtuClientsPool[connectionString];
-}
-
-export default {
-  isModbusAvailable,
-  HoneywellModbusTCPClient,
-  HoneywellModbusRTUClient,
-  getModbusTCPClient,
-  getModbusRTUClient,
-  withSerialLock,
-  REGISTERS
-};
+const tcpClientsPool=new Map(),rtuClientsPool=new Map();
+export function getModbusTCPClient(host,port=502,unitId=1){const key=host+':'+port+':'+unitId;if(!tcpClientsPool.has(key))tcpClientsPool.set(key,new HoneywellModbusTCPClient(host,port,unitId));return tcpClientsPool.get(key);}
+export function getModbusRTUClient(connectionString){if(!rtuClientsPool.has(connectionString))rtuClientsPool.set(connectionString,new HoneywellModbusRTUClient(connectionString));return rtuClientsPool.get(connectionString);}
+export default {isModbusAvailable,HoneywellModbusTCPClient,HoneywellModbusRTUClient,getModbusTCPClient,getModbusRTUClient,withSerialLock,REGISTERS};

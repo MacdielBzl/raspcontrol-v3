@@ -100,6 +100,7 @@ export const controller = {
 
   runOnce: async () => {
     try {
+      db.retryPendingPersistence?.();
       const devices = db.getDevices();
       if (devices.length === 0) {
         logger.debug('No hay dispositivos cargados en el manifiesto. Omitiendo ciclo de control.', 'CTRL');
@@ -565,29 +566,41 @@ export const controller = {
     const previousRequest = Date.parse(db.getDeviceState(deviceId).lastCommandRequestedAt ?? '');
     if (Number.isFinite(requestedAt) && Number.isFinite(previousRequest) && requestedAt < previousRequest) return {status:'superseded'};
     if (Number.isFinite(requestedAt)) db.saveDeviceState(deviceId, {lastCommandRequestedAt:new Date(requestedAt).toISOString()});
+    let setpointFailed = false;
     // 1. Manejo de cambio de Setpoint / Temperatura
     if (state.setpoint !== undefined || state.SET_TEMPERATURE !== undefined || state.SET_SETPOINT !== undefined) {
       const newSetpoint = Number(state.setpoint ?? state.SET_TEMPERATURE ?? state.SET_SETPOINT);
       if (Number.isFinite(newSetpoint)) {
-        dev.setpoint = newSetpoint;
-        db.saveDeviceState(deviceId, { lastActiveSetpoint: newSetpoint });
-        db.writeDeviceLog(deviceId, `Comando instantáneo recibido: actualizar Setpoint a ${newSetpoint}°C`);
-        logger.info(`Setpoint de ${dev.name} actualizado a ${newSetpoint}°C vía comando.`, 'CTRL');
-
-        // Si el dispositivo está controlado por Modbus Honeywell, transmitir el setpoint al termostato físico
-        const modbusTarget = (dev.pin >= 200 || dev.compressorPin >= 200) ? dev.device_id : (dev.tempId && (dev.tempId.startsWith('/dev/') || dev.tempId.includes('.') || dev.tempId.includes('tty')) ? dev.tempId : null);
+        const sensorId = typeof dev.tempId === 'string' ? dev.tempId : '';
+        const modbusTarget = (dev.pin >= 200 || dev.compressorPin >= 200) ? dev.device_id : (sensorId && (sensorId.startsWith('/dev/') || sensorId.includes('.') || sensorId.includes('tty')) ? sensorId : null);
         if (modbusTarget) {
-          import('./modbus_honeywell.js').then(({ getModbusRTUClient, getModbusTCPClient }) => {
+          try {
+            const {getModbusRTUClient, getModbusTCPClient} = await import('./modbus_honeywell.js');
             const isRTU = modbusTarget.startsWith('/dev/') || modbusTarget.includes('tty') || modbusTarget.includes('COM');
             const client = isRTU ? getModbusRTUClient(modbusTarget) : getModbusTCPClient(modbusTarget);
-            client.writeSetpoint(newSetpoint).catch(err => {
-              logger.error(`Error escribiendo setpoint en termostato Modbus ${modbusTarget}:`, err, 'CTRL');
-            });
-          }).catch(() => {});
+            if (await client.writeSetpoint(newSetpoint) !== true) throw new Error('Modbus write not acknowledged');
+          } catch (error) {
+            logger.error('Modbus setpoint failed; previous local setting retained.',error,'CTRL');
+            setpointFailed = true;
+          }
         }
-      }
+        if (!setpointFailed) {
+          dev.setpoint = newSetpoint;
+          db.saveDeviceState(deviceId,{lastActiveSetpoint:newSetpoint});
+          db.writeDeviceLog(deviceId,'Setpoint updated: '+newSetpoint);
+        }
+      } else setpointFailed = true;
     }
 
+    if (setpointFailed && state.on !== false && state.mode !== 'off') return {status:'rejected'};
+    const finishCommand = async () => {
+      await controller.runOnce();
+      const persisted = db.save() !== false && !db.hasPendingPersistence?.();
+      try { await controller.reportTelemetry(); } catch (error) { logger.error('Telemetry after command failed',error,'CTRL'); }
+      if (!persisted) return {status:'persistence_failed'};
+      if (setpointFailed) return {status:'rejected'};
+      return {status:outputEvidence.get(deviceId) === 'output_applied' ? 'output_applied' : 'received'};
+    };
     // 2. Modo Automático (restablecer a programación horaria)
     if (state.mode === 'auto' || state.clear_manual === true || state.auto === true) {
       db.saveDeviceState(deviceId, { manual_date: null, manual_on: null, mode: 'auto' });
@@ -608,10 +621,7 @@ export const controller = {
         compRelay.hasBeenWritten = false;
       }
 
-      db.save();
-      await controller.runOnce();
-      await controller.reportTelemetry();
-      return {status:outputEvidence.get(deviceId) === 'output_applied' ? 'output_applied' : 'received'};
+      return finishCommand();
     } 
     // 3. Modo Manual / Temporizador / Forzado de Encendido o Apagado / Cambio de Modo
     else if (state.on !== undefined || state.timer !== undefined || state.mode !== undefined) {
@@ -649,11 +659,12 @@ export const controller = {
         compRelay.hasBeenWritten = false;
       }
 
-      db.save();
-      await controller.runOnce();
-      await controller.reportTelemetry();
-      return {status:outputEvidence.get(deviceId) === 'output_applied' ? 'output_applied' : 'received'};
+      return finishCommand();
     }
+    if (state.setpoint !== undefined || state.SET_TEMPERATURE !== undefined || state.SET_SETPOINT !== undefined) {
+      return { status: db.save() === false || db.hasPendingPersistence?.() ? 'persistence_failed' : setpointFailed ? 'rejected' : 'received' };
+    }
+    return {status:'rejected'};
   },
 
   /**
@@ -698,14 +709,16 @@ export const controller = {
       telemetryData.push(record);
     }
 
-    const diskSpace = await hardware.getDiskSpace();
-    const selectors = hardware.readSelectorPins();
-    const cpuTempRes = await hardware.getTemperature('cpu');
+    let diskSpace = null, selectors = [], cpuTempRes = null;
+    try { diskSpace = await hardware.getDiskSpace(); } catch (error) { logger.error('Disk telemetry unavailable',error,'CTRL'); }
+    try { selectors = hardware.readSelectorPins(); } catch (error) { logger.error('Selector telemetry unavailable',error,'CTRL'); }
+    try { cpuTempRes = await hardware.getTemperature('cpu'); } catch (error) { logger.error('CPU telemetry unavailable',error,'CTRL'); }
 
     wsClient.uploadTelemetry({
       devices: telemetryData,
       metrics: {
         disk: diskSpace,
+        persistencePending: db.hasPendingPersistence?.() ?? false,
         selectors: selectors,
         cpuTemp: cpuTempRes?.success && Number.isFinite(cpuTempRes.temperature) ? cpuTempRes.temperature : null
       }

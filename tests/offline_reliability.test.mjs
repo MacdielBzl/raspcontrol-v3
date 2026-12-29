@@ -174,3 +174,14 @@ test('only increasing manifest revisions and command sequences are accepted on a
  await ws.handleMessage({event:'device_command',data:{deviceId:'a',sequence:1,state:{on:true}}});
  assert.deepEqual(manifests,[2]);assert.deepEqual(commands,[false]);
 });
+
+test('async ws send failure retires connection and keeps the unacknowledged record',async()=>{
+ const timers=new Map(),sockets=[],records=[];let next=0;
+ class FakeWS extends EventEmitter{static OPEN=1;constructor(){super();this.readyState=0;sockets.push(this)}send(payload,callback){if(JSON.parse(payload).event==='telemetry')queueMicrotask(()=>callback?.(new Error('EPIPE')))}terminate(){this.readyState=3;}}
+ const db={queueTelemetry(record){records.push({...record,queueId:'fixture'});return 'fixture'},getQueuedTelemetry:()=>records,removeQueuedTelemetryByIds(){records.pop()}};
+ const ws=await loadModule('websocket.js',{Date,setTimeout:(fn,ms)=>{timers.set(++next,{fn,ms});return next},clearTimeout:id=>timers.delete(id),setInterval(){return 0},clearInterval(){}},{ws:{default:FakeWS},'./config.js':{default:config},'./logger.js':{default:logger},'./db.js':{default:db},'./controller.js':{default:{}}});
+ ws.connect();const socket=sockets[0];socket.readyState=1;socket.emit('open');
+ await ws.handleMessage({event:'register_ack',data:{success:true,telemetryAck:true}});
+ ws.uploadTelemetry({devices:[]});await Promise.resolve();
+ assert.equal(socket.readyState,3);assert.equal(records.length,1);assert.equal(timers.size,1);
+});

@@ -19,20 +19,21 @@ try {
   SerialPort = serialportModule.SerialPort;
   isModbusAvailable = true;
 } catch (e) {
-  logger.warn('Modbus o SerialPort no están instalados. El módulo de medidores correrá en modo SIMULADO.', 'ENERGY');
+  logger.warn('Modbus/SerialPort unavailable; native samples will not be fabricated.', 'ENERGY');
 }
 
 // Float decoding from two 16-bit registers (IEEE 754 single precision)
 export function decodeFloat(high16, low16) {
+  if (![high16, low16].every(n => Number.isInteger(n) && n >= 0 && n <= 65535)) return null;
   if (high16 === 0 && low16 === 0) return 0;
   try {
     const buf = Buffer.alloc(4);
     buf.writeUInt16BE(high16, 0);
     buf.writeUInt16BE(low16, 2);
     const val = buf.readFloatBE(0);
-    return Number.isFinite(val) ? Math.round(val * 10000) / 10000 : 0;
+    return Number.isFinite(val) ? Math.round(val * 10000) / 10000 : null;
   } catch (err) {
-    return 0;
+    return null;
   }
 }
 
@@ -141,38 +142,44 @@ export const PROFILES = {
 /**
  * Reads a single device's Modbus registers and decodes them with timeout protection.
  */
-async function readDeviceModbus(client, profile, slaveId, serialport = null) {
+async function bounded(task, ms, description) {
+  let timer;
+  try { return await Promise.race([Promise.resolve().then(task), new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(description + ' timeout')), ms); })]); }
+  finally { clearTimeout(timer); }
+}
+async function closePort(port) {
+  if (!port?.isOpen) return;
+  try { await bounded(() => new Promise((resolve, reject) => port.close(err => err ? reject(err) : resolve())), 2000, 'Serial close'); }
+  catch (error) { logger.warn('Serial close failed: ' + error.message, 'ENERGY'); }
+}
+async function readDeviceModbus(client, profile, slaveId, serialport = null, transportFailed = () => false) {
   const data = {};
   
   if (!profile.registers || profile.registers.length === 0) return data;
 
   // Sonda rápida preliminar: verificar que el esclavo responde antes de iterar todo el perfil.
   // Evita retener el candado del bus por más de 100 segundos si un medidor está apagado.
+  if (transportFailed()) return null;
   const probeItem = profile.registers[0];
   try {
-    const probePromise = profile.readMethod === 'holding'
-      ? client.readHoldingRegisters(probeItem.address, probeItem.count)
-      : client.readInputRegisters(probeItem.address, probeItem.count);
-    const probeTimeout = new Promise((_, reject) =>
-      setTimeout(() => reject(new Error('Timeout en sonda rápida preliminar')), 900)
-    );
-    const probeRes = await Promise.race([probePromise, probeTimeout]);
-    if (!probeRes || !probeRes.response) {
+    const probeRes = await bounded(() => profile.readMethod === 'holding' ? client.readHoldingRegisters(probeItem.address, probeItem.count) : client.readInputRegisters(probeItem.address, probeItem.count), 900, 'Meter probe');
+    if (transportFailed() || !probeRes?.response) {
       logger.warn(`[Fast-Fail] Esclavo ${slaveId} no devolvió respuesta válida en sonda preliminar. Omitiendo perfil completo.`, 'ENERGY');
       if (serialport && typeof serialport.flush === 'function') {
-        try { serialport.flush(); } catch {}
+        try { await bounded(() => new Promise((resolve, reject) => serialport.flush(err => err ? reject(err) : resolve())), 1000, 'Serial flush'); } catch (error) { logger.warn('Serial flush failed: ' + error.message, 'ENERGY'); }
       }
       return null;
     }
   } catch (probeErr) {
     logger.warn(`[Fast-Fail] Medidor esclavo ${slaveId} no responde al sondeo inicial (${probeErr.message}). Omitiendo lectura para evitar bloqueo del bus RS-485.`, 'ENERGY');
     if (serialport && typeof serialport.flush === 'function') {
-      try { serialport.flush(); } catch {}
+      try { await bounded(() => new Promise((resolve, reject) => serialport.flush(err => err ? reject(err) : resolve())), 1000, 'Serial flush'); } catch (error) { logger.warn('Serial flush failed: ' + error.message, 'ENERGY'); }
     }
     return null;
   }
 
   for (const item of profile.registers) {
+    if (transportFailed()) return null;
     // Brief sleep to avoid overloading RS485 bus
     await new Promise(resolve => setTimeout(resolve, 50));
     
@@ -181,18 +188,12 @@ async function readDeviceModbus(client, profile, slaveId, serialport = null) {
     
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        const readPromise = profile.readMethod === 'holding'
-          ? client.readHoldingRegisters(item.address, item.count)
-          : client.readInputRegisters(item.address, item.count);
-        
-        const timeoutPromise = new Promise((_, reject) =>
-          setTimeout(() => reject(new Error(`Timeout de lectura en registro ${item.name}`)), 2500)
-        );
-
-        const response = await Promise.race([readPromise, timeoutPromise]);
+        const response = await bounded(() => profile.readMethod === 'holding' ? client.readHoldingRegisters(item.address, item.count) : client.readInputRegisters(item.address, item.count), 2500, 'Meter read ' + item.name);
+        if (transportFailed()) return null;
         
         if (response && response.response && response.response.body && response.response.body.valuesAsArray) {
           const rawRegisters = response.response.body.valuesAsArray;
+          if (!Array.isArray(rawRegisters) || rawRegisters.length !== item.count || rawRegisters.length % 2 !== 0) throw new Error('Unexpected register count');
           const floats = [];
           
           // Decode registers in pairs
@@ -202,6 +203,7 @@ async function readDeviceModbus(client, profile, slaveId, serialport = null) {
             floats.push(decodeFloat(high, low));
           }
           
+          if (floats.some(value => value === null)) throw new Error('Invalid IEEE754 sample');
           data[item.name] = floats;
           success = true;
           break;
@@ -285,7 +287,11 @@ export async function readAllMeters(devices) {
   // Check if we should run in mock mode
   const forceMock = process.env.HARDWARE_MODE === 'MOCK' || process.platform === 'win32';
   
-  if (forceMock || !isModbusAvailable) {
+  if (!forceMock && !isModbusAvailable) {
+    logger.warn('Native meter acquisition unavailable: missing Modbus/SerialPort.', 'ENERGY');
+    return [];
+  }
+  if (forceMock) {
     logger.debug('Ejecutando lectura de medidores en modo SIMULADO.', 'ENERGY');
     for (const dev of energyDevices) {
       const profileName = dev.config?.model || dev.config?.meterModel || 'UPM309';
@@ -294,7 +300,8 @@ export async function readAllMeters(devices) {
         deviceId: dev.id,
         esmM: dev.esmM,
         externalId: dev.externalId,
-        data: mockData
+        data: mockData,
+        simulated: true
       });
       logger.info(`[SIMULACIÓN] Medidor ${dev.name} (esmM: ${dev.esmM}) leído con éxito.`, 'ENERGY');
     }
@@ -302,7 +309,8 @@ export async function readAllMeters(devices) {
   }
   
   // Real Modbus RTU execution with port discovery and explicit configuration precedence
-  const configuredPort = process.env.ENERGY_SERIAL_PORT || energyDevices.find(d => d.config?.serialPort || d.config?.port)?.config?.serialPort;
+  const configured = energyDevices.find(d => d.config?.serialPort || d.config?.port)?.config;
+  const configuredPort = process.env.ENERGY_SERIAL_PORT || configured?.serialPort || configured?.port;
   let primaryPort = configuredPort;
 
   if (!primaryPort) {
@@ -326,6 +334,8 @@ export async function readAllMeters(devices) {
 
   return await withSerialLock(primaryPort, async () => {
     let serialport = null;
+    let retired = false;
+    let transportError = null;
 
     try {
       logger.info(`Conectando puerto serial Modbus bajo bloqueo: ${primaryPort}...`, 'ENERGY');
@@ -338,21 +348,16 @@ export async function readAllMeters(devices) {
         autoOpen: false
       });
 
-      const opened = await new Promise((resolve) => {
-        serialport.open((err) => {
-          if (err) {
-            logger.debug(`Error al abrir puerto ${primaryPort}: ${err.message}`, 'ENERGY');
-            resolve(false);
-          } else {
-            resolve(true);
-          }
+      // Install error containment before open and keep it for late driver events.
+      serialport.on('error', err => { transportError = err; logger.warn('Serial transport error: ' + err.message, 'ENERGY'); });
+      serialport.on('close', () => { if (!retired) transportError = new Error('Serial port closed'); });
+      await bounded(() => new Promise((resolve, reject) => {
+        serialport.open(err => {
+          if (retired) { if (serialport.isOpen) void closePort(serialport); return; }
+          if (err) reject(err); else resolve();
         });
-      });
-
-      if (!opened) {
-        logger.warn(`No se pudo abrir ${primaryPort} para medidores.`, 'ENERGY');
-        return [];
-      }
+      }), 4000, 'Meter serial open');
+      if (transportError) return [];
 
       const RTUClient = Modbus.client?.RTU || Modbus.default?.client?.RTU || Modbus.client;
 
@@ -372,7 +377,7 @@ export async function readAllMeters(devices) {
           // Expire requests before the 900ms probe deadline so a timed-out
           // client cannot keep queued requests active on the next slave.
           const client = new RTUClient(serialport, Number(slaveId), 800);
-          const readings = await readDeviceModbus(client, profile, slaveId, serialport);
+          const readings = await readDeviceModbus(client, profile, slaveId, serialport, () => Boolean(transportError));
           if (readings && Object.keys(readings).length > 0) {
             results.push({
               deviceId: dev.id,
@@ -398,15 +403,8 @@ export async function readAllMeters(devices) {
     } catch (err) {
       logger.error('Error general durante la lectura de medidores:', err, 'ENERGY');
     } finally {
-      if (serialport && serialport.isOpen) {
-        await new Promise((resolve) => {
-          try {
-            serialport.close(() => resolve());
-          } catch {
-            resolve();
-          }
-        });
-      }
+      retired = true;
+      await closePort(serialport);
     }
 
     return results;

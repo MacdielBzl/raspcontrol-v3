@@ -53,7 +53,7 @@ async function databaseFixture({primary,backup,failPin,failDisk}={}){
  const stable={manifest:{gatewayId:'g',devices:[dev('old',12)]},deviceStates:{old:{on:true}},schedules:[],offlineTelemetry:[]};
  const files=new Map([[cfg.JSON_DB_PATH,primary??JSON.stringify(stable)]]);
  if(backup!==undefined)files.set(cfg.JSON_DB_PATH+'.bak',backup===true?JSON.stringify(stable):backup);
- const fs={existsSync:p=>files.has(p),readFileSync:p=>files.get(p),writeFileSync:(p,v)=>{if(failDisk)throw new Error('disk full');files.set(p,v)},renameSync:(a,b)=>{files.set(b,files.get(a));files.delete(a)},copyFileSync:(a,b)=>files.set(b,files.get(a))};
+ const fs={existsSync:p=>files.has(p),readFileSync:p=>files.get(p),writeFileSync:(p,v)=>{if(typeof failDisk==="function"?failDisk():failDisk)throw new Error('disk full');files.set(p,v)},renameSync:(a,b)=>{files.set(b,files.get(a));files.delete(a)},copyFileSync:(a,b)=>files.set(b,files.get(a))};
  const writes=[];
  const db=await load('db.js',{'node:crypto':{randomUUID:()=> 'fixture-'+Math.random()},fs:{default:fs},path:{default:{}},'moment-timezone':{default:moment},'./config.js':{default:cfg},'./logger.js':{default:logger},'./hardware.js':{default:{GpioRelay:class{constructor(pin){this.pin=pin}async write(v){writes.push([this.pin,v]);return this.pin!==failPin}async release(){}}}}},{setTimeout:()=>1});
  db.init();return {db,files,writes};
@@ -97,4 +97,24 @@ test('older server manifest cannot overwrite a newer local command',async()=>{
 test('new valid manifest is backed up immediately',async()=>{
  const f=await databaseFixture();assert.equal(await f.db.saveManifest({gatewayId:'g',devices:[dev('old',12),dev('new',13)]}),true);
  const backup=JSON.parse(f.files.get(cfg.JSON_DB_PATH+'.bak'));assert.deepEqual(backup.manifest.devices.map(d=>d.id),['old','new']);
+});
+
+test('failed critical state save reports failure and can recover without losing the volatile state',async()=>{
+ let fail=true;
+ const f=await databaseFixture({failDisk:()=>fail});
+ assert.equal(f.db.saveDeviceState('old',{on:false}),false);
+ assert.equal(f.db.getDeviceState('old').on,false);
+ assert.equal(f.db.hasPendingPersistence(),true);
+ fail=false;
+ assert.equal(f.db.retryPendingPersistence(),true);
+ assert.equal(f.db.hasPendingPersistence(),false);
+ assert.equal(JSON.parse(f.files.get(cfg.JSON_DB_PATH)).deviceStates.old.on,false);
+});
+test('command is not acknowledged as durable when persistence fails, while local OFF can still be applied',async()=>{
+ const f=await controllerFixture([dev('p',1)]);
+ f.db.save=()=>false;
+ f.db.hasPendingPersistence=()=>true;
+ const result=await f.controller.handleCommand('p',{on:false,requestedAt:'2026-12-29T20:01:00Z'});
+ assert.equal(result.status,'persistence_failed');
+ assert.equal(f.writes.some(([p,v])=>p===1&&v===1),true);
 });

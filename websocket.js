@@ -108,8 +108,9 @@ export const wsClient = {
       });
 
       ws.on('error', (error) => {
-        isConnecting = false;
-        logger.error('El WebSocket encontró un error:', error.message || error, 'NET');
+        if (ws !== receivingSocket) return;
+        logger.error('WebSocket error:', error, 'NET');
+        wsClient.forceReconnect();
       });
 
       ws.on('pong', () => {
@@ -217,7 +218,13 @@ export const wsClient = {
     
     try {
       const payload = JSON.stringify({ event, data });
-      ws.send(payload);
+      const sendingSocket = ws;
+      sendingSocket.send(payload, error => {
+        if (error && ws === sendingSocket) {
+          logger.error('WebSocket async send failed: ' + event, error, 'NET');
+          wsClient.forceReconnect();
+        }
+      });
       logger.debug(`Evento WebSocket enviado: ${event}`, 'NET');
       return true;
     } catch (error) {
@@ -302,6 +309,7 @@ export const wsClient = {
               }
             } catch (cmdErr) {
               logger.error('Error procesando comando para el dispositivo ' + data.deviceId, cmdErr, 'NET');
+              if (stillCurrent() && data.commandId && registered) wsClient.send('command_ack', {deviceId:data.deviceId,commandId:data.commandId,status:'rejected',physicalConfirmed:null});
             }
           }
         }

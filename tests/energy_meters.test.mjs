@@ -10,7 +10,7 @@ test('skips an unresponsive slave before reading two addresses on the shared por
   const errors = [];
   let pendingRequests = 0;
   const context = vm.createContext({
-    Buffer, process: { platform: 'linux', env: { ENERGY_SERIAL_PORT: '/dev/test' } },
+    Buffer, clearTimeout, process: { platform: 'linux', env: { ENERGY_SERIAL_PORT: '/dev/test' } },
     setTimeout: (fn, delay) => {
       const timer = setTimeout(fn, delay < 900 ? 0 : delay);
       if (delay >= 900) timer.unref();

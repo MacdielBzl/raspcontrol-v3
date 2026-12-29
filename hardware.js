@@ -129,14 +129,14 @@ export class GpioRelay {
           const { getModbusRTUClient } = await import('./modbus_honeywell.js');
           const client = getModbusRTUClient(this.deviceId);
         const success = await client.writeSystemMode(isLogicalOn);
-        if (success === false) return false;
+        if (success !== true) return false;
         this.hasBeenWritten = true; this.lastWrittenLevel = physicalLevel;
         return true;
         } else if (isTCP) {
           const { getModbusTCPClient } = await import('./modbus_honeywell.js');
           const client = getModbusTCPClient(this.deviceId);
         const success = await client.writeSystemMode(isLogicalOn);
-        if (success === false) return false;
+        if (success !== true) return false;
         this.hasBeenWritten = true; this.lastWrittenLevel = physicalLevel;
         return true;
         } else {
@@ -348,22 +348,30 @@ export async function getTemperature(sensorId) {
         const { getModbusRTUClient } = await import('./modbus_honeywell.js');
         const client = getModbusRTUClient(sensorId);
         const temp = await client.readTemperature();
-        const response = { success: temp !== 999 && !isNaN(temp), temperature: temp, status: temp !== 999 ? 'OK' : 'MODBUS_ERROR' };
+        const valid = Number.isFinite(temp) && temp !== 999;
+        const response = { success: valid, temperature: valid ? temp : null, status: valid ? 'OK' : 'MODBUS_ERROR' };
         tempCache[sensorId] = { timestamp: now, data: response };
         return response;
       } catch (err) {
         logger.error('Fallo al importar o leer el sensor Modbus RTU', err, 'HW');
+        const response = {success:false,temperature:null,status:'MODBUS_ERROR'};
+        tempCache[sensorId] = {timestamp:now,data:response};
+        return response;
       }
     } else if (isTCP) {
       try {
         const { getModbusTCPClient } = await import('./modbus_honeywell.js');
         const client = getModbusTCPClient(sensorId);
         const temp = await client.readTemperature();
-        const response = { success: temp !== 999 && !isNaN(temp), temperature: temp, status: temp !== 999 ? 'OK' : 'MODBUS_ERROR' };
+        const valid = Number.isFinite(temp) && temp !== 999;
+        const response = { success: valid, temperature: valid ? temp : null, status: valid ? 'OK' : 'MODBUS_ERROR' };
         tempCache[sensorId] = { timestamp: now, data: response };
         return response;
       } catch (err) {
         logger.error('Fallo al importar o leer el sensor Modbus TCP', err, 'HW');
+        const response = {success:false,temperature:null,status:'MODBUS_ERROR'};
+        tempCache[sensorId] = {timestamp:now,data:response};
+        return response;
       }
     }
   }
@@ -389,7 +397,8 @@ export async function getTemperature(sensorId) {
     return response;
   }
 
-  if (isMockHardware || !sensorId) {
+  if (!sensorId && !isMockHardware) return {success:false,temperature:null,status:'UNAVAILABLE'};
+  if (isMockHardware) {
     const simulatedTemp = 20.0 + Math.random() * 6.0;
     const response = { success: true, temperature: parseFloat(simulatedTemp.toFixed(2)), status: 'OK' };
     tempCache[sensorId || 'mock'] = { timestamp: now, data: response };
@@ -565,38 +574,23 @@ export function getDiskSpace() {
       });
     }
 
-    exec("df -k /", (err, stdout, stderr) => {
-      const fallback = { usedspace: 0, freespace: 0, totalspace: 0 };
-      if (err || !stdout) {
-        logger.error(`Error al ejecutar el comando df: ${stderr || err.message}`, null, 'HW');
-        return resolve(fallback);
-      }
-
-      try {
-        const lines = stdout.trim().split('\n');
-        if (lines.length < 2) return resolve(fallback);
-
-        const parts = lines[1].replace(/\s+/g, ' ').split(' ');
-        if (parts.length >= 4) {
-          const totalKB = parseFloat(parts[1]);
-          const usedKB = parseFloat(parts[2]);
-          const freeKB = parseFloat(parts[3]);
-
-          const totalGB = parseFloat((totalKB / 1024.0 / 1024.0).toFixed(2));
-          const usedGB = parseFloat((usedKB / 1024.0 / 1024.0).toFixed(2));
-          const freeGB = parseFloat((freeKB / 1024.0 / 1024.0).toFixed(2));
-
-          return resolve({
-            usedspace: usedGB,
-            freespace: freeGB,
-            totalspace: totalGB
-          });
-        }
-      } catch (parseErr) {
-        logger.error('Error al analizar la salida del comando df', parseErr, 'HW');
-      }
-      resolve(fallback);
-    });
+    const finish = value => { clearTimeout(timer); resolve(value); };
+    const timer = setTimeout(() => resolve(null), 2500);
+    try {
+      exec("df -Pk /", { timeout: 2000, maxBuffer: 65536 }, (err, stdout, stderr) => {
+        try {
+          if (err || typeof stdout !== 'string' || !stdout.trim()) {
+            logger.warn('Disk information unavailable: ' + (stderr || err?.message || 'empty stdout'), 'HW');
+            return finish(null);
+          }
+          const parts = stdout.trim().split('\n').at(-1).trim().split(/\s+/);
+          const values = parts.slice(1,4).map(Number);
+          if (values.length !== 3 || values.some(n => !Number.isFinite(n) || n < 0) || values[0] <= 0) return finish(null);
+          const [totalspace, usedspace, freespace] = values.map(n => Number((n/1024/1024).toFixed(2)));
+          finish({totalspace,usedspace,freespace});
+        } catch (error) { logger.error('Disk parsing failed',error,'HW');finish(null); }
+      });
+    } catch(error) {logger.error('df invocation failed',error,'HW');finish(null);}
   });
 }
 
