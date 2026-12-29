@@ -188,3 +188,9 @@ test('requested NATIVE mode never reports simulated success when native GPIO lib
   assert.equal(await relay.write(0), false);
   assert.equal(relay.hasBeenWritten, false);
 });
+
+test('absent CPU sensor does not generate fake temperature in native mode',async()=>{
+  const {hardware}=await importHardwareWithFixture({writeResults:[]});
+  const sample=await hardware.default.getTemperature('cpu');
+  assert.equal(sample.success,false);assert.equal(sample.temperature,null);assert.equal(sample.status,'UNAVAILABLE');
+});

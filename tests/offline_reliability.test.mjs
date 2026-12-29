@@ -152,3 +152,25 @@ test('offline queue uses stable IDs, configurable retention and does not remove 
   assert.equal(db.getQueuedTelemetry().some(r=>r.queueId===id),false);
   assert.equal(db.getQueuedTelemetry().at(-1).sample,500);
 });
+
+test('permanent rejection quarantines head and immediately sends next queued record', async () => {
+  const timers = new Map(), sockets=[], records=[], sent=[], rejected=[];let next=0,sequence=0;
+  class FakeWS extends EventEmitter { static OPEN=1; constructor(){super();this.readyState=0;sockets.push(this);} send(x){sent.push(JSON.parse(x));} terminate(){this.readyState=3;} }
+  const db={queueTelemetry(record){const queueId='id-'+(++sequence);records.push({...record,queueId});return queueId;},getQueuedTelemetry:()=>records,
+    quarantineTelemetry(id,reason){const idx=records.findIndex(r=>r.queueId===id);if(idx<0)return false;rejected.push({...records.splice(idx,1)[0],reason});return true;}};
+  const ws=await loadModule('websocket.js',{Date,setTimeout:(fn,ms)=>{timers.set(++next,{fn,ms});return next},clearTimeout:id=>timers.delete(id),setInterval(){return 0},clearInterval(){}},{ws:{default:FakeWS},'./config.js':{default:config},'./logger.js':{default:logger},'./db.js':{default:db},'./controller.js':{default:{}}});
+  ws.connect();const socket=sockets[0];socket.readyState=1;socket.emit('open');await ws.handleMessage({event:'register_ack',data:{success:true,telemetryAck:true}});
+  ws.uploadTelemetry({devices:[]});ws.uploadTelemetry({devices:[]});
+  await ws.handleMessage({event:'telemetry_rejected',data:{queueId:'id-1',reason:'unlinked_device'}});
+  assert.deepEqual(rejected.map(r=>r.queueId),['id-1']);assert.equal(sent.at(-1).data.queueId,'id-2');
+});
+test('only increasing manifest revisions and command sequences are accepted on a session',async()=>{
+ const manifests=[],commands=[];
+ const ws=await loadModule('websocket.js',{Date,setTimeout:()=>1,clearTimeout(){},setInterval(){return 0},clearInterval(){}},{ws:{default:{OPEN:1}},'./config.js':{default:config},'./logger.js':{default:logger},'./db.js':{default:{}},'./controller.js':{default:{applyManifest:async m=>{manifests.push(m.revision);return true}}}});
+ ws.onDeviceCommand(async(id,state)=>{commands.push(state.on)});
+ await ws.handleMessage({event:'gateway_manifest',data:{revision:2,devices:[]}});
+ await ws.handleMessage({event:'gateway_manifest',data:{revision:1,devices:[]}});
+ await ws.handleMessage({event:'device_command',data:{deviceId:'a',sequence:2,state:{on:false}}});
+ await ws.handleMessage({event:'device_command',data:{deviceId:'a',sequence:1,state:{on:true}}});
+ assert.deepEqual(manifests,[2]);assert.deepEqual(commands,[false]);
+});

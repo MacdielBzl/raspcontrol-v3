@@ -13,8 +13,33 @@ let dataStore = {
   },
   deviceStates: {},
   schedules: [],
-  offlineTelemetry: []
+  offlineTelemetry: [],
+  rejectedTelemetry: []
 };
+let recoveryRequired = false;
+const backupPath = config.JSON_DB_PATH + '.bak';
+function validStore(parsed) {
+  return parsed && Array.isArray(parsed.manifest?.devices) &&
+    parsed.manifest.devices.every(d => d && typeof d.id === 'string' && d.id.trim()) &&
+    new Set(parsed.manifest.devices.map(d => d.id)).size === parsed.manifest.devices.length &&
+    (parsed.manifest.gatewayId == null || parsed.manifest.gatewayId === config.GATEWAY_ID) &&
+    parsed.deviceStates && typeof parsed.deviceStates === 'object' && !Array.isArray(parsed.deviceStates) &&
+    Array.isArray(parsed.schedules) && Array.isArray(parsed.offlineTelemetry);
+}
+function readValid(file) {
+  const parsed = JSON.parse(fs.readFileSync(file, 'utf-8'));
+  if (!validStore(parsed)) throw new Error('Base local no válida');
+  return parsed;
+}
+function outputKey(dev, pin) {
+  const number = Number(pin);
+  if (!Number.isInteger(number) || number < 0 || (number >= 100 && number < 200 && number > 115)) throw new Error('Pin inválido');
+  if (number >= 200) {
+    if (typeof dev.device_id !== 'string' || !dev.device_id.trim()) throw new Error('Dirección Modbus ausente');
+    return 'modbus:' + dev.device_id.trim();
+  }
+  return 'pin:' + number;
+}
 
 // In-memory buffer for device logs to protect SD card NAND flash from continuous wear
 const logBuffer = [];
@@ -51,63 +76,74 @@ export const db = {
    */
   init: () => {
     try {
+      let parsed = null;
       if (fs.existsSync(config.JSON_DB_PATH)) {
-        const fileContent = fs.readFileSync(config.JSON_DB_PATH, 'utf-8');
-        const parsed = JSON.parse(fileContent);
-        
-        // Ensure proper schema structure on load
-        dataStore = {
-          manifest: parsed.manifest || { gatewayId: config.GATEWAY_ID, devices: [] },
-          deviceStates: parsed.deviceStates || {},
-          schedules: parsed.schedules || [],
-          offlineTelemetry: (Array.isArray(parsed.offlineTelemetry) ? parsed.offlineTelemetry : []).map(record => ({ ...record, queueId: record?.queueId || randomUUID() }))
-        };
-        if (Array.isArray(parsed.offlineTelemetry) && parsed.offlineTelemetry.some(record => !record?.queueId)) db.save();
-        logger.info(`Base de datos cargada con éxito: ${dataStore.manifest.devices.length} dispositivos mapeados en el manifiesto.`, 'DB');
-      } else {
-        logger.warn(`No se encontró el archivo de base de datos en ${config.JSON_DB_PATH}. Creando una base de datos nueva limpia.`, 'DB');
-        db.save();
+        try { parsed = readValid(config.JSON_DB_PATH); }
+        catch (err) { logger.error('Base principal inválida; intentando respaldo.', err, 'DB'); }
       }
+      if (!parsed && fs.existsSync(backupPath)) {
+        try {
+          parsed = readValid(backupPath);
+          logger.warn('Recuperada configuración desde el último respaldo válido.', 'DB');
+        } catch (err) { logger.error('Respaldo local inválido.', err, 'DB'); }
+      }
+      if (parsed) {
+        dataStore = {
+          manifest: parsed.manifest,
+          deviceStates: parsed.deviceStates,
+          schedules: parsed.schedules,
+          offlineTelemetry: parsed.offlineTelemetry.map(record => ({ ...record, queueId: record?.queueId || randomUUID() })),
+          rejectedTelemetry: Array.isArray(parsed.rejectedTelemetry) ? parsed.rejectedTelemetry : []
+        };
+        if (parsed.offlineTelemetry.some(record => !record?.queueId)) db.save();
+        logger.info('Base local cargada: ' + dataStore.manifest.devices.length + ' dispositivos.', 'DB');
+      } else if (fs.existsSync(config.JSON_DB_PATH) || fs.existsSync(backupPath)) {
+        recoveryRequired = true;
+        logger.error('No hay configuración local válida; se conserva el archivo dañado y se espera un manifiesto válido.', null, 'DB');
+      } else db.save();
     } catch (error) {
-      logger.error('Fallo al inicializar la base de datos, restableciendo al esquema predeterminado.', error, 'DB');
-      db.save();
+      recoveryRequired = true;
+      logger.error('Fallo al inicializar base local; no se sobrescribe.', error, 'DB');
     }
   },
 
-  /**
-   * Safely and atomically writes the current dataStore to disk.
-   */
+  /** Atomic primary replacement with validated last-known-good backup. */
   save: () => {
-    const tempPath = `${config.JSON_DB_PATH}.tmp`;
+    if (recoveryRequired) return false;
+    const tempPath = config.JSON_DB_PATH + '.tmp';
     try {
       const dataStr = JSON.stringify(dataStore, null, 2);
+      if (!validStore(JSON.parse(dataStr))) throw new Error('Estado local inválido');
+      if (fs.existsSync(config.JSON_DB_PATH)) {
+        try {
+          const previous = readValid(config.JSON_DB_PATH);
+          fs.writeFileSync(backupPath + '.tmp', JSON.stringify(previous), 'utf-8');
+          fs.renameSync(backupPath + '.tmp', backupPath);
+        } catch (err) { logger.warn('No se pudo actualizar respaldo válido: ' + err.message, 'DB'); }
+      }
       fs.writeFileSync(tempPath, dataStr, 'utf-8');
-      
-      // Atomic rename: On POSIX/Linux, renameSync atomically replaces the destination.
-      // We do NOT call unlinkSync first to prevent data loss in case of sudden power cuts.
-      try {
-        fs.renameSync(tempPath, config.JSON_DB_PATH);
-      } catch (renameErr) {
-        // Fallback for Windows file-locking or cross-device edge cases
-        fs.copyFileSync(tempPath, config.JSON_DB_PATH);
-        if (fs.existsSync(tempPath)) {
-          try { fs.unlinkSync(tempPath); } catch {}
+      if (fs.openSync && fs.fsyncSync && fs.closeSync) {
+        const fd = fs.openSync(tempPath, 'r+');
+        try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+      }
+      if (fs.existsSync(config.JSON_DB_PATH)) {
+        try { readValid(config.JSON_DB_PATH); } catch {
+          if (fs.copyFileSync) fs.copyFileSync(config.JSON_DB_PATH, config.JSON_DB_PATH + '.corrupt');
         }
       }
+      fs.renameSync(tempPath, config.JSON_DB_PATH);
       logger.debug('Base de datos guardada de forma atómica en disco.', 'DB');
+      return true;
     } catch (error) {
-      logger.error('Fallo al guardar la base de datos en el disco.', error, 'DB');
-      // Emergency fallback direct write
-      try {
-        fs.writeFileSync(config.JSON_DB_PATH, JSON.stringify(dataStore, null, 2), 'utf-8');
-      } catch {}
+      logger.error('Fallo al guardar base local; se conserva la copia previa.', error, 'DB');
+      return false;
     }
   },
 
   /**
    * Overwrites the device manifest and active schedules.
    */
-  saveManifest: (manifestData) => {
+  saveManifest: async (manifestData) => {
     const validDevices = Array.isArray(manifestData?.devices) && manifestData.devices.every(
       dev => dev && typeof dev === 'object' && typeof dev.id === 'string' && dev.id.trim() &&
         (dev.schedules == null || Array.isArray(dev.schedules))
@@ -117,8 +153,31 @@ export const db = {
       logger.error('Manifiesto inválido: se conserva la última configuración local.', null, 'DB');
       return false;
     }
-    const oldDevices = dataStore.manifest.devices || [];
-    const newDevices = manifestData.devices;
+    const previousManifest = dataStore.manifest;
+    const previousSchedules = dataStore.schedules;
+    const previousStates = JSON.parse(JSON.stringify(dataStore.deviceStates));
+    const wasRecovering = recoveryRequired;
+    const oldDevices = previousManifest.devices || [];
+    const newDevices = manifestData.devices.map(dev => ({...dev}));
+    const routes = new Map();
+    try {
+      for (const dev of newDevices) {
+        for (const pin of [dev.pin, dev.compressorPin]) if (pin != null) {
+          const key = outputKey(dev, pin);
+          if (routes.has(key)) throw new Error('Salida física duplicada: ' + key);
+          routes.set(key, dev.id);
+        }
+      }
+      for (const dev of oldDevices) {
+        for (const pin of [dev.pin, dev.compressorPin]) if (pin != null) {
+          const key = outputKey(dev, pin);
+          if (routes.has(key) && routes.get(key) !== dev.id) throw new Error('Transferencia de salida requiere mantenimiento: ' + key);
+        }
+      }
+    } catch (error) {
+      logger.error('Manifiesto rechazado; se conserva la configuración local.', error, 'DB');
+      return false;
+    }
     // Never hot-remap an existing physical output; the old pin may still be energized.
     const route = dev => [
       dev.pin == null ? null : Number(dev.pin),
@@ -136,44 +195,23 @@ export const db = {
     }
     const nowStr = moment().tz(config.TIMEZONE).format(config.DATE_TIME_FORMAT);
     
-    // Apagar relevadores de dispositivos que fueron removidos o desvinculados del manifiesto
-    oldDevices.forEach(oldDev => {
-      const stillExists = newDevices.some(d => d.id === oldDev.id);
-      if (!stillExists) {
-        const msg = `Dispositivo ${oldDev.name} (${oldDev.id}) desvinculado o eliminado del manifiesto. Apagando relevadores...`;
-        logger.warn(msg, 'DB');
-        const activeLow = oldDev.active_high ? false : (oldDev.active_low !== false);
-        if (oldDev.pin != null) {
-          const pinStillInUse = newDevices.some(d => d.pin === oldDev.pin || d.compressorPin === oldDev.pin);
-          if (!pinStillInUse) {
-            try {
-              const relay = new hardware.GpioRelay(oldDev.pin, oldDev.device_id, activeLow);
-              relay.write(1); // 1 = APAGADO
-              relay.release();
-            } catch (e) {
-              logger.error(`Error apagando pin ${oldDev.pin} de dispositivo eliminado:`, e, 'DB');
-            }
-          } else {
-            logger.info(`Pin ${oldDev.pin} transferido a otro dispositivo en el nuevo manifiesto. Manteniendo estado sin interrupción.`, 'DB');
-          }
+    // Removal is a checked transition, never a fire-and-forget write.
+    const removed = oldDevices.filter(old => !newDevices.some(dev => dev.id === old.id));
+    for (const old of removed) {
+      db.saveDeviceState(old.id, { pendingRemoval: true });
+      const activeLow = old.active_high ? false : (old.active_low !== false);
+      try {
+        for (const pin of [old.compressorPin, old.pin]) if (pin != null) {
+          const relay = new hardware.GpioRelay(pin, old.device_id, activeLow);
+          if (!await relay.write(1)) throw new Error('Salida no desactivada: ' + pin);
+          await relay.release();
         }
-        if (oldDev.compressorPin != null) {
-          const compPinStillInUse = newDevices.some(d => d.pin === oldDev.compressorPin || d.compressorPin === oldDev.compressorPin);
-          if (!compPinStillInUse) {
-            try {
-              const compRelay = new hardware.GpioRelay(oldDev.compressorPin, oldDev.device_id, activeLow);
-              compRelay.write(1); // 1 = APAGADO
-              compRelay.release();
-            } catch (e) {
-              logger.error(`Error apagando compressorPin ${oldDev.compressorPin} de dispositivo eliminado:`, e, 'DB');
-            }
-          } else {
-            logger.info(`Pin ${oldDev.compressorPin} transferido a otro dispositivo en el nuevo manifiesto. Manteniendo estado sin interrupción.`, 'DB');
-          }
-        }
-        delete dataStore.deviceStates[oldDev.id];
+      } catch (error) {
+        logger.error('Eliminación pendiente: no se confirmó la salida apagada de ' + old.id, error, 'DB');
+        return false;
       }
-    });
+    }
+    for (const old of removed) delete dataStore.deviceStates[old.id];
 
     newDevices.forEach(newDev => {
       const oldDev = oldDevices.find(d => d.id === newDev.id);
@@ -191,7 +229,13 @@ export const db = {
 
       // Reconciliar estado runtime preservando temporizadores manuales activos
       const existingState = dataStore.deviceStates[newDev.id] || {};
+      if (existingState.pendingRemoval) existingState.pendingRemoval = false;
+      const localRequest = Date.parse(existingState.lastCommandRequestedAt ?? '');
+      const serverRequest = Date.parse(newDev.control_requested_at ?? '');
+      const staleRequest = Number.isFinite(localRequest) && (!Number.isFinite(serverRequest) || serverRequest < localRequest);
+      const authoritativeRequest = Number.isFinite(serverRequest) && (!Number.isFinite(localRequest) || serverRequest >= localRequest);
       const hasActiveManualTimer = existingState.manual_date && nowStr < existingState.manual_date;
+      if (authoritativeRequest) existingState.lastCommandRequestedAt = new Date(serverRequest).toISOString();
 
       if (newDev.status === 'disabled' || newDev.status === 'inactive' || newDev.status === 'off') {
         dataStore.deviceStates[newDev.id] = {
@@ -201,8 +245,13 @@ export const db = {
           manual_on: false,
           lastActiveSetpoint: newDev.setpoint ?? existingState.lastActiveSetpoint
         };
-      } else if (hasActiveManualTimer) {
-        // Preservar la anulación manual temporal activa
+      } else if (staleRequest || (hasActiveManualTimer && !authoritativeRequest)) {
+        // Preserve local command until the server persists that command or a newer one.
+        newDev.mode = existingState.mode || 'manual';
+        newDev.manual_date = existingState.manual_date ?? null;
+        newDev.manual_on = existingState.manual_on ?? null;
+        newDev.manual_expires_at = oldDev?.manual_expires_at ?? null;
+        if (staleRequest && oldDev) newDev.setpoint = oldDev.setpoint;
         dataStore.deviceStates[newDev.id] = {
           ...existingState,
           mode: existingState.mode || 'manual',
@@ -231,7 +280,7 @@ export const db = {
 
     dataStore.manifest = {
       gatewayId: manifestData.gatewayId || config.GATEWAY_ID,
-      devices: manifestData.devices || []
+      devices: newDevices
     };
     
     // Extract schedules from devices config
@@ -247,7 +296,21 @@ export const db = {
       }
     });
 
-    db.save();
+    recoveryRequired = false;
+    if (!db.save()) {
+      // No new configuration may become active if it cannot survive a restart.
+      dataStore.manifest = previousManifest; dataStore.schedules = previousSchedules;
+      dataStore.deviceStates = previousStates; recoveryRequired = wasRecovering;
+      for (const old of removed) dataStore.deviceStates[old.id] = { ...dataStore.deviceStates[old.id], pendingRemoval: true };
+      logger.error('Manifiesto no confirmado en disco; se conserva la configuración anterior.', null, 'DB');
+      return false;
+    }
+    // A newly accepted configuration gets an immediate recovery copy, not merely
+    // the previous (possibly empty) manifest. The primary was already committed.
+    try {
+      fs.writeFileSync(backupPath + '.tmp', JSON.stringify(dataStore, null, 2), 'utf-8');
+      fs.renameSync(backupPath + '.tmp', backupPath);
+    } catch (error) { logger.error('Manifiesto guardado, pero respaldo no disponible.', error, 'DB'); }
     logger.success(`Manifiesto sincronizado: ${dataStore.manifest.devices.length} dispositivos, ${dataStore.schedules.length} calendarios registrados.`, 'DB');
     return true;
   },
@@ -292,7 +355,7 @@ export const db = {
     };
 
     // Mitigación de desgaste de tarjeta SD: Solo guardar físicamente en disco ante cambios de estado críticos.
-    const criticalKeys = ['on', 'compressorOn', 'manual_on', 'manual_date', 'lastActiveSetpoint', 'lastTurnedOff', 'lastCompressorOff', 'lastSoftTripKey', 'softTripPendingKey'];
+    const criticalKeys = ['lastCommandRequestedAt', 'pendingRemoval', 'on', 'compressorOn', 'manual_on', 'manual_date', 'lastActiveSetpoint', 'lastTurnedOff', 'lastCompressorOff', 'lastSoftTripKey', 'softTripPendingKey'];
     const hasCriticalChange = Object.keys(state).some(key => {
       return criticalKeys.includes(key) && oldState[key] !== state[key];
     });
@@ -362,6 +425,26 @@ export const db = {
    */
   getQueuedTelemetry: () => {
     return dataStore.offlineTelemetry;
+  },
+
+  getRejectedTelemetry: () => dataStore.rejectedTelemetry,
+  quarantineTelemetry: (queueId, reason) => {
+    const record = dataStore.offlineTelemetry.find(item => item.queueId === queueId);
+    if (!record) return false;
+    const queued = dataStore.offlineTelemetry;
+    const rejected = dataStore.rejectedTelemetry;
+    dataStore.offlineTelemetry = queued.filter(item => item.queueId !== queueId);
+    const retained = [...rejected, { ...record, rejectedAt: new Date().toISOString(), reason: String(reason || 'rejected').slice(0, 200) }];
+    const limit = config.MAX_OFFLINE_TELEMETRY || 2000;
+    if (retained.length > limit) logger.warn('Límite de cuarentena alcanzado; se conservan los últimos ' + limit + ' registros rechazados.', 'DB');
+    dataStore.rejectedTelemetry = retained.slice(-limit);
+    if (!db.save()) {
+      dataStore.offlineTelemetry = queued;
+      dataStore.rejectedTelemetry = rejected;
+      return false;
+    }
+    logger.warn('Telemetría trasladada a cola de rechazados para diagnóstico: ' + queueId, 'DB');
+    return true;
   },
 
   /** Removes only the exact records that were accepted, never newly queued records. */

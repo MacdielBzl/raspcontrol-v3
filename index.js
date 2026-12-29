@@ -36,9 +36,7 @@ async function start() {
     db.init();
 
     // 2. Setup WebSocket command routing to controller
-    wsClient.onDeviceCommand((deviceId, state) => {
-      controller.handleCommand(deviceId, state);
-    });
+    wsClient.onDeviceCommand((deviceId, state, stillCurrent) => controller.handleCommand(deviceId, state, stillCurrent));
 
     // 3. Connect to Next.js WebApp WebSocket
     wsClient.connect();

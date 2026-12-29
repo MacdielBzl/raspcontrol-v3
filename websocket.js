@@ -18,6 +18,8 @@ let supportsTelemetryAck = false;
 let pendingTelemetryAck = null;
 let telemetryAckTimeout = null;
 const liveQueueIds = new Set();
+let lastManifestRevision = 0;
+const commandSequences = new Map();
 
 const HEARTBEAT_INTERVAL_MS = 25000;
 const HEARTBEAT_ACK_TIMEOUT_MS = 12000;
@@ -86,10 +88,12 @@ export const wsClient = {
         });
       });
 
+      const receivingSocket = ws;
       ws.on('message', (data) => {
+        if (ws !== receivingSocket) return;
         try {
           const message = JSON.parse(data.toString());
-          wsClient.handleMessage(message);
+          void wsClient.handleMessage(message, receivingSocket).catch(error => logger.error('Error procesando mensaje WS.', error, 'NET'));
         } catch (error) {
           logger.error('Fallo al analizar el JSON del mensaje WS entrante.', error, 'NET');
         }
@@ -130,6 +134,8 @@ export const wsClient = {
     supportsTelemetryAck = false;
     pendingTelemetryAck = null;
     liveQueueIds.clear();
+    lastManifestRevision = 0;
+    commandSequences.clear();
     if (telemetryAckTimeout) {
       clearTimeout(telemetryAckTimeout);
       telemetryAckTimeout = null;
@@ -223,7 +229,9 @@ export const wsClient = {
   /**
    * Handles incoming WebSocket messages by routing them based on event type.
    */
-  handleMessage: async (message) => {
+  handleMessage: async (message, sourceSocket = ws) => {
+    if (sourceSocket !== ws) return;
+    const stillCurrent = () => sourceSocket === ws;
     if (!message || typeof message !== 'object') return;
     const { event, data } = message;
     if (!event) return;
@@ -256,26 +264,44 @@ export const wsClient = {
         wsClient.flushOfflineTelemetry();
         break;
 
+      case 'telemetry_rejected':
+        if (!registered || !supportsTelemetryAck || !pendingTelemetryAck || data?.queueId !== pendingTelemetryAck) break;
+        if (!db.quarantineTelemetry(pendingTelemetryAck, data.reason)) break;
+        if (telemetryAckTimeout) clearTimeout(telemetryAckTimeout);
+        telemetryAckTimeout = null;
+        liveQueueIds.delete(pendingTelemetryAck);
+        pendingTelemetryAck = null;
+        wsClient.flushOfflineTelemetry();
+        break;
+
       case 'gateway_manifest':
-        if (data) {
+        if (data && (!sourceSocket || registered)) {
+          const versioned = Number.isSafeInteger(data.revision) && data.revision > 0;
+          if (versioned && data.revision <= lastManifestRevision) break;
+          if (!versioned && lastManifestRevision > 0) break;
+          if (versioned) lastManifestRevision = data.revision;
           logger.sync('Se recibió actualización de manifiesto del servidor.', 'NET');
-          if (db.saveManifest(data) === false) break;
-          try {
-            controller.run();
-          } catch (ctrlErr) {
-            logger.error('Error al invocar ciclo de control tras actualización de manifiesto.', ctrlErr, 'NET');
-          }
+          await controller.applyManifest(data, stillCurrent);
         }
         break;
 
       case 'device_command':
-        if (data && data.deviceId) {
-          logger.info(`Comando de dispositivo recibido para ${data.deviceId}`, 'NET');
+        if (data && data.deviceId && (!sourceSocket || registered)) {
+          const seq = data.sequence;
+          const prev = commandSequences.get(data.deviceId) || 0;
+          if (Number.isSafeInteger(seq) && seq > 0) {
+            if (seq <= prev) break;
+            commandSequences.set(data.deviceId, seq);
+          } else if (prev > 0) break;
           if (commandCallback) {
             try {
-              commandCallback(data.deviceId, data.state);
+              const result = await commandCallback(data.deviceId, data.state, () =>
+                stillCurrent() && (!Number.isSafeInteger(seq) || commandSequences.get(data.deviceId) === seq));
+              if (stillCurrent() && data.commandId && registered) {
+                wsClient.send('command_ack', { deviceId: data.deviceId, commandId: data.commandId, status: result?.status || 'received', physicalConfirmed: null });
+              }
             } catch (cmdErr) {
-              logger.error(`Error procesando comando para el dispositivo ${data.deviceId}:`, cmdErr, 'NET');
+              logger.error('Error procesando comando para el dispositivo ' + data.deviceId, cmdErr, 'NET');
             }
           }
         }

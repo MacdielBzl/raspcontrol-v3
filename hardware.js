@@ -383,8 +383,7 @@ export async function getTemperature(sensorId) {
       logger.error('Error al leer la temperatura del CPU', err, 'HW');
     }
     if (!response) {
-      const simulatedCpu = 40.0 + Math.random() * 10.0;
-      response = { success: true, temperature: parseFloat(simulatedCpu.toFixed(2)), status: 'OK' };
+      response = { success: false, temperature: null, status: 'UNAVAILABLE' };
     }
     tempCache[sensorId] = { timestamp: now, data: response };
     return response;

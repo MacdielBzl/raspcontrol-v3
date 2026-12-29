@@ -159,3 +159,12 @@ Este proyecto está bajo la Licencia MIT.
 - `MAX_OFFLINE_TELEMETRY` limita el número de mensajes retenidos (2000 por defecto; rango 500–20000). Si se alcanza, se registra el descarte de los más antiguos. Ajustar el límite considerando la frecuencia de muestreo y almacenamiento; no equivale a retención indefinida. La escritura de cola está agrupada para limitar desgaste de SD, por lo que un corte brusco puede perder datos aún no guardados.
 - Con un servidor que anuncia `telemetryAck`, cada registro identificado permanece en cola hasta un acuse de persistencia positivo. Si falta el acuse se reintenta con el mismo identificador (entrega al menos una vez: un acuse perdido puede causar duplicados). Con servidores anteriores se conserva el protocolo compatible y se registra que no existe confirmación de persistencia.
 - Antes de actualizar equipos de producción, verificar la copia local y preservar `.env` y `db_store_v3.json`; probar sin carga física en banco, incluyendo modo offline, reinicio, reconexión y secuencias de relevadores.
+
+
+### Resiliencia y evidencia de operación (2026-12-29)
+
+- El enclavamiento acepta una salida del padre aplicada en el ciclo actual; cuando no hay entrada de retorno, esto no confirma que el equipo esté girando, bombeando o funcionando. No sustituye protecciones físicas.
+- Los cambios de manifiesto y comandos se serializan con el lazo; las revisiones por sesión evitan aplicar manifiestos/comandos anteriores. El secuestro programado prevalece sobre manual normal. Remapeos y transferencias de pines exigen una transición de mantenimiento.
+- `db_store_v3.json.bak` conserva configuración válida. Si las dos copias fallan, no se inventa un manifiesto; el equipo espera sincronización válida y requiere verificar su contingencia física. Fallar la persistencia rechaza la configuración nueva.
+- `telemetry_rejected` permite trasladar un registro definitivamente rechazado a cuarentena local (`rejectedTelemetry`), que conserva hasta MAX_OFFLINE_TELEMETRY registros y registra la rotación. El acuse normal sigue confirmando persistencia, no estado físico; la entrega puede duplicar históricos ante pérdida de un acuse.
+- La telemetría identifica `stateEvidence` como `output_applied`, `simulated` o `unknown`; `physicalConfirmed` continúa nulo sin una señal real. Temporizadores nuevos usan `expiresAt` UTC. Probar servidor y gateway coordinados, en banco antes de actualizar equipos instalados.

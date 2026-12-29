@@ -29,12 +29,39 @@ function getRelayInstance(pin, deviceId, activeLow = true) {
  * Properly handles midnight transitions (e.g., 22:00:00 to 06:00:00 across days).
  */
 function isScheduleActive(sch) {
-  return isScheduleActiveAt(sch, new Date(), config.TIMEZONE);
+  try { return isScheduleActiveAt(sch, new Date(), config.TIMEZONE); }
+  catch (error) { logger.error('Calendario inválido; se omite sin detener otros equipos.', error, 'CTRL'); return false; }
 }
 
-// Sequential execution queue for the control loop
-let isLoopRunning = false;
-let hasPendingRun = false;
+// Serialize configuration, commands and the hardware loop. Coalesce periodic ticks.
+let controlTail = Promise.resolve();
+let periodicRun = null;
+const outputEvidence = new Map();
+function serialize(task) {
+  const next = controlTail.then(task);
+  controlTail = next.catch(error => logger.error('Error en tarea de control serializada.', error, 'CTRL'));
+  return next;
+}
+const requiresParent = dev => dev.equipment_id != null && String(dev.equipment_id) !== '';
+const findParent = (devices, dev) => devices.find(d => String(d.id) === String(dev.equipment_id) || (d._id != null && String(d._id) === String(dev.equipment_id)));
+const wantsRun = (dev, target) => typeof target === 'object' && target !== null
+  ? Boolean(dev.compressorPin != null ? target.compressor : target.fan) : Boolean(target);
+function forceOff(target) {
+  if (target && typeof target === 'object') { target.fan = target.lockout === true; target.compressor = false; }
+  return typeof target === 'object' ? target : false;
+}
+function dependencyOrder(devices) {
+  const ordered = [], visiting = new Set(), visited = new Set();
+  function visit(dev) {
+    if (visited.has(dev.id) || visiting.has(dev.id)) return;
+    visiting.add(dev.id);
+    const parent = requiresParent(dev) && findParent(devices, dev);
+    if (parent) visit(parent);
+    visiting.delete(dev.id); visited.add(dev.id); ordered.push(dev);
+  }
+  devices.forEach(visit);
+  return ordered;
+}
 
 export const controller = {
   /**
@@ -48,15 +75,30 @@ export const controller = {
   /**
    * Punto de entrada principal para ejecutar un ciclo del lazo de control con cola de ejecución segura.
    */
-  run: async () => {
-    if (isLoopRunning) {
-      hasPendingRun = true;
-      logger.debug('El ciclo del lazo de control ya está en ejecución. Marcando ejecución pendiente.', 'CTRL');
-      return;
+  run: () => {
+    if (periodicRun) return periodicRun;
+    periodicRun = serialize(() => controller.runOnce()).finally(() => { periodicRun = null; });
+    return periodicRun;
+  },
+
+  applyManifest: (manifest, stillCurrent = () => true) => serialize(async () => {
+    if (!stillCurrent()) return false;
+    const before = db.getDevices();
+    const accepted = await db.saveManifest(manifest);
+    for (const old of before) if (db.getDeviceState(old.id).pendingRemoval === true) {
+      for (const pin of [old.pin,old.compressorPin]) if (pin != null) delete relayPins[String(Number(pin))+'-'+(old.device_id||'')];
+      outputEvidence.delete(old.id);
     }
+    if (!accepted) return false;
+    // Discard evidence and cached handles for removed devices/pins only.
+    const currentIds = new Set(db.getDevices().map(dev => dev.id));
+    for (const id of outputEvidence.keys()) if (!currentIds.has(id)) outputEvidence.delete(id);
+    for (const old of before) if (!currentIds.has(old.id)) for (const pin of [old.pin,old.compressorPin]) if (pin != null) delete relayPins[String(Number(pin))+'-'+(old.device_id||'')];
+    await controller.runOnce();
+    return true;
+  }),
 
-    isLoopRunning = true;
-
+  runOnce: async () => {
     try {
       const devices = db.getDevices();
       if (devices.length === 0) {
@@ -70,9 +112,16 @@ export const controller = {
       const tempReadings = {};
       for (const dev of devices) {
         if (dev.tempId) {
-          const res = await hardware.getTemperature(dev.tempId);
+          let res;
+          try {
+            if (typeof dev.tempId !== 'string') throw new TypeError('tempId debe ser texto');
+            res = await hardware.getTemperature(dev.tempId);
+          } catch (error) {
+            logger.error('Sensor no disponible para ' + dev.name, error, 'CTRL');
+            res = { success: false, status: 'ERROR' };
+          }
           const status = (res && res.status) || 'ERROR';
-          if (res && res.success && typeof res.temperature === 'number' && !isNaN(res.temperature)) {
+          if (res && res.success && Number.isFinite(res.temperature)) {
             tempReadings[dev.id] = res.temperature;
             db.saveDeviceState(dev.id, { currentVal: res.temperature, sensorStatus: status });
             logger.info(`Lectura de temperatura para ${dev.name}: ${res.temperature}°C (Estado Sensor: ${status})`, 'CTRL');
@@ -90,7 +139,7 @@ export const controller = {
       
       for (const dev of devices) {
         // Comprobar si el dispositivo está deshabilitado o inactivo en el sistema
-        const isDisabled = dev.status === 'disabled' || dev.status === 'inactive' || dev.status === 'off';
+        const isDisabled = dev.status === 'disabled' || dev.status === 'inactive' || dev.status === 'off' || db.getDeviceState(dev.id).pendingRemoval === true;
         if (isDisabled) {
           logger.info(`Dispositivo ${dev.name} está DESHABILITADO en el sistema. Forzando relevadores a APAGADO.`, 'CTRL');
           db.writeDeviceLog(dev.id, 'Dispositivo deshabilitado en el sistema: forzando apagado de relevadores.');
@@ -112,7 +161,8 @@ export const controller = {
         // Si hay múltiples calendarios activos, priorizar acciones de apagado o bloqueo (seguridad/ahorro)
         let activeSch = null;
         if (activeSchedules.length > 0) {
-          activeSch = activeSchedules.find(s => s.action?.on === false || s.action?.lockout === true) || activeSchedules[0];
+          activeSch = activeSchedules.find(s => s.action?.lockout === true || s.action?.offMode === 'lockout') ||
+            activeSchedules.find(s => s.action?.on === false) || activeSchedules[0];
         }
         
         let desiredOn = false;
@@ -133,15 +183,21 @@ export const controller = {
           const manualDate = dev.manual_date || currentState.manual_date || null;
           if (manualDate) {
             const nowStr = moment().tz(config.TIMEZONE).format(config.DATE_TIME_FORMAT);
-            manualActive = nowStr < manualDate;
+            manualActive = dev.manual_expires_at ? Date.now() < new Date(dev.manual_expires_at).getTime() : nowStr < manualDate;
           } else if (isExplicitManual) {
             // Modo manual permanente: no expira automáticamente
             manualActive = true;
           }
         }
 
-        if (manualActive) {
-          desiredOn = manualOn;
+        const scheduledLockout = activeSch && (activeSch.action?.lockout === true || activeSch.action?.offMode === 'lockout');
+        if (scheduledLockout) {
+          desiredOn = false;
+          isLockout = isTransferSwitch;
+        } else if (currentState.mode === 'off' || dev.mode === 'off') {
+          desiredOn = false;
+        } else if (manualActive) {
+          desiredOn = manualOn === true;
           logger.debug(`Control manual activo para el dispositivo ${dev.name}: forzando estado a ${desiredOn ? 'ENCENDIDO' : 'APAGADO'}`, 'CTRL');
           db.writeDeviceLog(dev.id, `Control manual activo: forzando estado a ${desiredOn ? 'ENCENDIDO' : 'APAGADO'}`);
         } else if (activeSch) {
@@ -224,7 +280,8 @@ export const controller = {
             fan: targetPin1,
             compressor: targetPin2,
             shouldSoftTrip: Boolean(shouldSoftTrip),
-            softTripKey
+            softTripKey,
+            lockout: isTransferSwitch && isLockout
           };
 
         } else {
@@ -273,45 +330,6 @@ export const controller = {
         }
       }
 
-      // 3. Aplicar enclavamientos de seguridad (evaluando correctamente padres booleanos y estructurados)
-      // Ejecutar en bucle de propagación para resolver cadenas jerárquicas (A -> B -> C)
-      let interlockChanged = true;
-      let interlockPasses = 0;
-      while (interlockChanged && interlockPasses < devices.length) {
-        interlockChanged = false;
-        interlockPasses++;
-
-        for (const dev of devices) {
-          if (dev.equipment_id) {
-            // Comparar estrictamente contra el ID del equipo padre (no contra hermanos que compartan equipment_id)
-            const parent = devices.find(d => String(d.id) === String(dev.equipment_id) || String(d._id) === String(dev.equipment_id));
-            const parentTarget = parent ? targetStates[parent.id] : false;
-            
-            // Un equipo padre está activo si es true o si es un objeto con fan o compressor en true
-            const isParentOn = parentTarget && (typeof parentTarget === 'object' ? Boolean(parentTarget.fan || parentTarget.compressor) : Boolean(parentTarget));
-            
-            if (!isParentOn) {
-              const currentTarget = typeof targetStates[dev.id] === 'object' 
-                ? (targetStates[dev.id].fan || targetStates[dev.id].compressor) 
-                : targetStates[dev.id];
-
-              if (currentTarget) {
-                logger.warn(`[Enclavamiento de Seguridad] Forzando el apagado de ${dev.name} porque el equipo padre ${parent ? parent.name : dev.equipment_id} está APAGADO.`, 'CTRL');
-                db.writeDeviceLog(dev.id, `Enclavamiento de seguridad: Forzando apagado porque el equipo padre está APAGADO.`);
-                
-                if (typeof targetStates[dev.id] === 'object') {
-                  targetStates[dev.id].fan = false;
-                  targetStates[dev.id].compressor = false;
-                } else {
-                  targetStates[dev.id] = false;
-                }
-                interlockChanged = true;
-              }
-            }
-          }
-        }
-      }
-
       // 4. Aplicar salvaguardas de ciclo corto con protección de arranque de gateway (espera_para_encender)
       const now = Date.now();
       for (const dev of devices) {
@@ -356,8 +374,27 @@ export const controller = {
         }
       }
 
-      // 5. Ejecutar estados en el hardware físico y actualizar la base de datos
-      for (const dev of devices) {
+      // Recompute dependencies AFTER restart-delay safeguards. Missing/invalid/cyclic
+      // parent relations cannot grant permission. Shutting down children first avoids
+      // leaving dependents running solely on a stale desired-parent value.
+      const ordered = dependencyOrder(devices);
+      for (let pass = 0; pass < devices.length; pass++) {
+        for (const dev of ordered) if (requiresParent(dev)) {
+          const parent = findParent(devices, dev);
+          if (!parent || parent === dev || !wantsRun(parent, targetStates[parent.id])) {
+            targetStates[dev.id] = forceOff(targetStates[dev.id]);
+          }
+        }
+      }
+      const available = new Set();
+      const requestedOff = ordered.filter(dev => !wantsRun(dev, targetStates[dev.id])).reverse();
+      const requestedOn = ordered.filter(dev => wantsRun(dev, targetStates[dev.id]));
+      for (const dev of [...requestedOff, ...requestedOn]) {
+        outputEvidence.delete(dev.id);
+        if (requiresParent(dev)) {
+          const parent = findParent(devices, dev);
+          if (!parent || !available.has(parent.id)) targetStates[dev.id] = forceOff(targetStates[dev.id]);
+        }
         const dType = String(dev.type || '').toLowerCase();
         const isTransferSwitch = dev.isTransferSwitch || (dev.compressorPin != null && dType !== 'hvac');
         const isHvac = dType === 'hvac' || dev.compressorPin != null;
@@ -456,6 +493,13 @@ export const controller = {
               db.saveDeviceState(dev.id, extraState);
             }
           }
+          // A successful output is command evidence, not contactor/process feedback.
+          const fanApplied = !relay1 || (relay1.hasBeenWritten && db.getDeviceState(dev.id).on === target.fan);
+          const compressorApplied = !relay2 || (relay2.hasBeenWritten && db.getDeviceState(dev.id).compressorOn === target.compressor);
+          if (fanApplied && compressorApplied && (relay1 || relay2) && !db.getDeviceState(dev.id).softTripPendingKey) {
+            outputEvidence.set(dev.id, hardware.isMockHardware ? 'simulated' : 'output_applied');
+            if (wantsRun(dev, target)) available.add(dev.id);
+          }
 
         } else {
           // Relevador estándar único
@@ -484,41 +528,47 @@ export const controller = {
               await new Promise(resolve => setTimeout(resolve, 500));
             }
           }
+          if (relay.hasBeenWritten && db.getDeviceState(dev.id).on === targetOn) {
+            outputEvidence.set(dev.id, hardware.isMockHardware ? 'simulated' : 'output_applied');
+            if (targetOn) available.add(dev.id);
+          }
         }
       }
 
     } catch (error) {
       logger.error('Ocurrió un error en el ciclo de la tarea de control.', error, 'CTRL');
-    } finally {
-      isLoopRunning = false;
-      if (hasPendingRun) {
-        hasPendingRun = false;
-        logger.debug('Procesando ejecución pendiente encolada del lazo de control...', 'CTRL');
-        setTimeout(() => {
-          controller.run();
-        }, 50);
-      }
     }
   },
 
   /**
    * Maneja los comandos de estado inmediatos recibidos desde el WebSocket.
    */
-  handleCommand: async (deviceId, state) => {
-    if (!state) return;
+  handleCommand: (deviceId, state, stillCurrent = () => true) => serialize(async () => {
+    if (!stillCurrent()) return {status:'superseded'};
+    const result = await controller.handleCommandOnce(deviceId, state);
+    return result || {status:'received'};
+  }),
+
+  handleCommandOnce: async (deviceId, state) => {
+    if (!state) return {status:'rejected'};
     logger.sync(`Ejecutando comando instantáneo para el dispositivo ${deviceId}: ${JSON.stringify(state)}`, 'CTRL');
     
     const devices = db.getDevices();
     const dev = devices.find(d => d.id === deviceId);
     if (!dev) {
       logger.warn(`Fallo de comando: dispositivo ${deviceId} no encontrado.`, 'CTRL');
-      return;
+      return {status:'rejected'};
     }
 
+    if (state.expiresAt != null && (!Number.isFinite(Date.parse(state.expiresAt)) || Date.parse(state.expiresAt) <= Date.now())) return {status:'rejected'};
+    const requestedAt = Date.parse(state.requestedAt ?? '');
+    const previousRequest = Date.parse(db.getDeviceState(deviceId).lastCommandRequestedAt ?? '');
+    if (Number.isFinite(requestedAt) && Number.isFinite(previousRequest) && requestedAt < previousRequest) return {status:'superseded'};
+    if (Number.isFinite(requestedAt)) db.saveDeviceState(deviceId, {lastCommandRequestedAt:new Date(requestedAt).toISOString()});
     // 1. Manejo de cambio de Setpoint / Temperatura
     if (state.setpoint !== undefined || state.SET_TEMPERATURE !== undefined || state.SET_SETPOINT !== undefined) {
       const newSetpoint = Number(state.setpoint ?? state.SET_TEMPERATURE ?? state.SET_SETPOINT);
-      if (!isNaN(newSetpoint)) {
+      if (Number.isFinite(newSetpoint)) {
         dev.setpoint = newSetpoint;
         db.saveDeviceState(deviceId, { lastActiveSetpoint: newSetpoint });
         db.writeDeviceLog(deviceId, `Comando instantáneo recibido: actualizar Setpoint a ${newSetpoint}°C`);
@@ -542,6 +592,7 @@ export const controller = {
     if (state.mode === 'auto' || state.clear_manual === true || state.auto === true) {
       db.saveDeviceState(deviceId, { manual_date: null, manual_on: null, mode: 'auto' });
       dev.manual_date = null;
+      dev.manual_expires_at = null;
       dev.manual_on = null;
       dev.mode = 'auto';
       db.writeDeviceLog(deviceId, 'Comando instantáneo recibido: restaurar modo AUTOMÁTICO (por horario)');
@@ -558,24 +609,30 @@ export const controller = {
       }
 
       db.save();
-      await controller.run();
+      await controller.runOnce();
       await controller.reportTelemetry();
+      return {status:outputEvidence.get(deviceId) === 'output_applied' ? 'output_applied' : 'received'};
     } 
     // 3. Modo Manual / Temporizador / Forzado de Encendido o Apagado / Cambio de Modo
     else if (state.on !== undefined || state.timer !== undefined || state.mode !== undefined) {
       let manualDate = null;
-      if (state.timer && !isNaN(Number(state.timer))) {
+      if (state.expiresAt != null) {
+        const expiry = new Date(state.expiresAt);
+        if (!Number.isFinite(expiry.getTime()) || expiry.getTime() <= Date.now()) return;
+        manualDate = moment(expiry).tz(config.TIMEZONE).format(config.DATE_TIME_FORMAT);
+      } else if (Number.isFinite(Number(state.timer)) && Number(state.timer) > 0) {
         manualDate = moment().tz(config.TIMEZONE).add(Number(state.timer), 'minutes').format(config.DATE_TIME_FORMAT);
       }
       
       const currentState = db.getDeviceState(deviceId);
       const targetOn = state.on !== undefined 
-        ? Boolean(state.on) 
+        ? state.on === true
         : (state.mode === 'off' ? false : (currentState.on !== undefined ? currentState.on : (dev.manual_on !== null && dev.manual_on !== undefined ? dev.manual_on : (dev.state?.on || false))));
       const targetMode = state.mode || (state.on !== undefined ? 'manual' : dev.mode || 'manual');
 
       db.saveDeviceState(deviceId, { manual_date: manualDate, manual_on: targetOn, mode: targetMode });
       dev.manual_date = manualDate;
+      dev.manual_expires_at = state.expiresAt || null;
       dev.manual_on = targetOn;
       dev.mode = targetMode;
 
@@ -593,8 +650,9 @@ export const controller = {
       }
 
       db.save();
-      await controller.run();
+      await controller.runOnce();
       await controller.reportTelemetry();
+      return {status:outputEvidence.get(deviceId) === 'output_applied' ? 'output_applied' : 'received'};
     }
   },
 
@@ -616,6 +674,8 @@ export const controller = {
       const record = {
         deviceId: dev.id,
         on: state.on || false,
+        stateEvidence: outputEvidence.get(dev.id) || 'unknown',
+        physicalConfirmed: null,
         lastUpdated: state.updatedAt || new Date().toISOString()
       };
 
@@ -624,9 +684,13 @@ export const controller = {
       }
 
       if (dev.tempId) {
-        const tempRes = await hardware.getTemperature(dev.tempId);
+        let tempRes;
+        try {
+          if (typeof dev.tempId !== 'string') throw new TypeError('tempId debe ser texto');
+          tempRes = await hardware.getTemperature(dev.tempId);
+        } catch { tempRes = { success: false, status: 'ERROR' }; }
         record.sensorStatus = (tempRes && tempRes.status) || 'ERROR';
-        if (tempRes && tempRes.success && typeof tempRes.temperature === 'number' && !isNaN(tempRes.temperature)) {
+        if (tempRes && tempRes.success && Number.isFinite(tempRes.temperature)) {
           record.temperature = tempRes.temperature;
         }
       }
@@ -643,7 +707,7 @@ export const controller = {
       metrics: {
         disk: diskSpace,
         selectors: selectors,
-        cpuTemp: cpuTempRes?.temperature || 0
+        cpuTemp: cpuTempRes?.success && Number.isFinite(cpuTempRes.temperature) ? cpuTempRes.temperature : null
       }
     });
   }
